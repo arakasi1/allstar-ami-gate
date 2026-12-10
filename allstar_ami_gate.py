@@ -43,8 +43,22 @@ MAX_MESSAGES_BEFORE_LOGIN = 5
 PASS_ANY = frozenset({"ping", "logoff", "events", "rptstatus", "rptlocalnodes"})
 
 LOGIN_NAME = re.compile(r"[A-Za-z0-9_.@-]+")
-GENERAL_KEYS = {"listen", "port", "upstream_host", "upstream_port", "upstream_username", "upstream_secret"}
+GENERAL_KEYS = {
+    "listen", "port", "upstream_host", "upstream_port", "upstream_username", "upstream_secret",
+    "local_nodes", "club",
+}
 LOGIN_KEYS = {"secret", "permit", "mode"}
+
+# app_rpt's ilink function codes the gate knows, and the config section that
+# enables each. A code missing here is refused whatever the config says.
+LINK_CODES = {"3": "connect", "13": "connect_permanent", "1": "disconnect", "11": "disconnect"}
+LINK_SECTIONS = frozenset(LINK_CODES.values())
+UPTIME_SECTION = "uptime"
+UPTIME_COMMANDS = frozenset({"core show uptime", "core show uptime seconds"})
+# ASCII digits only: \d and int() also accept other scripts' digits, which
+# would let a look-alike node number pass the check.
+NODE_NUMBER = re.compile(r"[0-9]+")
+LINK_COMMAND = re.compile(r"rpt cmd ([0-9]+) ilink ([0-9]+) ([0-9]+)")
 
 log = logging.getLogger("allstar-ami-gate")
 
@@ -88,6 +102,10 @@ class Config:
     upstream_username: str
     upstream_secret: str = field(repr=False)
     logins: dict[str, Login] = field(default_factory=dict)
+    local_nodes: frozenset[str] = frozenset()
+    # Only enabled link sections appear here, each with its expanded targets.
+    link_targets: dict[str, frozenset[str]] = field(default_factory=dict)
+    uptime: bool = False
 
 
 def _port(section: str, key: str, value: str) -> int:
@@ -166,18 +184,41 @@ def load_config(path: str) -> Config:
         if not general.get(key, "").strip():
             raise ConfigError(f"[general] {key} is missing")
 
+    local_nodes = _node_list("general", "local_nodes", general.get("local_nodes", ""))
+    club = _node_list("general", "club", general.get("club", ""))
+
     logins: dict[str, Login] = {}
+    link_targets: dict[str, frozenset[str]] = {}
+    uptime = False
     for section in parser.sections():
+        values = parser[section]
         if section == "general":
+            continue
+        if section in LINK_SECTIONS:
+            _check_keys(section, values, {"enabled", "targets"})
+            targets = _targets(section, values.get("targets", ""), club)
+            if _enabled(section, values):
+                if not targets:
+                    raise ConfigError(f"[{section}] is enabled but targets is missing")
+                if not local_nodes:
+                    raise ConfigError(f"[{section}] is enabled but [general] local_nodes is missing")
+                link_targets[section] = targets
+            continue
+        if section == UPTIME_SECTION:
+            _check_keys(section, values, {"enabled"})
+            uptime = _enabled(section, values)
             continue
         kind, _, name = section.partition(":")
         if kind != "login" or not LOGIN_NAME.fullmatch(name):
             raise ConfigError(f"[{section}] is not a known section")
-        logins[name] = _load_login(section, name, parser[section])
+        logins[name] = _load_login(section, name, values)
     if not logins:
         raise ConfigError("no [login:NAME] section; nothing could log in")
 
     return Config(
+        local_nodes=local_nodes,
+        link_targets=link_targets,
+        uptime=uptime,
         listen=general["listen"].strip(),
         port=_port("general", "port", general.get("port", "5038")),
         upstream_host=general.get("upstream_host", "127.0.0.1").strip(),
@@ -188,17 +229,57 @@ def load_config(path: str) -> Config:
     )
 
 
-def _load_login(section: str, name: str, values: configparser.SectionProxy) -> Login:
-    unknown = set(values) - LOGIN_KEYS
+def _check_keys(section: str, values: configparser.SectionProxy, allowed: set[str]) -> None:
+    unknown = set(values) - allowed
     if unknown:
         raise ConfigError(f"[{section}] unknown setting: {', '.join(sorted(unknown))}")
+
+
+def _enabled(section: str, values: configparser.SectionProxy) -> bool:
+    """An action section's `enabled`: off unless the sysop says yes."""
+    value = values.get("enabled", "no").strip().lower()
+    if value not in configparser.ConfigParser.BOOLEAN_STATES:
+        raise ConfigError(f"[{section}] enabled must be yes or no")
+    return configparser.ConfigParser.BOOLEAN_STATES[value]
+
+
+def _items(value: str) -> list[str]:
+    """A setting's list items, separated by commas or whitespace."""
+    return [item for item in re.split(r"[\s,]+", value.strip()) if item]
+
+
+def _node_list(section: str, key: str, value: str) -> frozenset[str]:
+    """Node numbers separated by commas or spaces, kept as the digit strings sent on the wire."""
+    nodes: set[str] = set()
+    for item in _items(value):
+        if not NODE_NUMBER.fullmatch(item):
+            raise ConfigError(f"[{section}] {key}: {item!r} is not a node number")
+        nodes.add(item)
+    return frozenset(nodes)
+
+
+def _targets(section: str, value: str, club: frozenset[str]) -> frozenset[str]:
+    """Expand a section's `targets`: `club` and node numbers, in any mix."""
+    targets: set[str] = set()
+    for item in _items(value):
+        if item.lower() == "club":
+            if not club:
+                raise ConfigError(f"[{section}] targets names club, but [general] club is missing")
+            targets |= club
+        elif NODE_NUMBER.fullmatch(item):
+            targets.add(item)
+        else:
+            raise ConfigError(f"[{section}] targets: {item!r} is not 'club' or a node number")
+    return frozenset(targets)
+
+
+def _load_login(section: str, name: str, values: configparser.SectionProxy) -> Login:
+    _check_keys(section, values, LOGIN_KEYS)
     secret = values.get("secret", "").strip()
     if not secret:
         raise ConfigError(f"[{section}] secret is missing")
     networks = []
-    for item in re.split(r"[\s,]+", values.get("permit", "").strip()):
-        if not item:
-            continue
+    for item in _items(values.get("permit", "")):
         try:
             networks.append(ipaddress.ip_network(item, strict=True))
         except ValueError:
@@ -209,6 +290,42 @@ def _load_login(section: str, name: str, values: configparser.SectionProxy) -> L
     if mode not in ("read", "write"):
         raise ConfigError(f"[{section}] mode must be read or write")
     return Login(name=name, secret=secret, permit=tuple(networks), mode=cast(Mode, mode))
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """The gate's decision on one Command: `text` is what to send, or None to refuse."""
+
+    text: str | None
+    reason: str
+
+
+def judge_command(config: Config, login: Login, command: str | None) -> Verdict:
+    """Decide whether a logged-in client's Command may reach Asterisk.
+
+    The text is whitespace-normalised first, and only that normalised text is
+    ever sent, so what was checked is exactly what runs.
+    """
+    text = " ".join((command or "").split())
+    if text in UPTIME_COMMANDS:
+        if not config.uptime:
+            return Verdict(None, "uptime is not enabled")
+        return Verdict(text, "uptime")
+    match = LINK_COMMAND.fullmatch(text)
+    if match is None or match[2] not in LINK_CODES:
+        return Verdict(None, "Command not permitted by the gate")
+    local, code, target = match.groups()
+    section = LINK_CODES[code]
+    if login.mode != "write":
+        return Verdict(None, "login is read-only")
+    targets = config.link_targets.get(section)
+    if targets is None:
+        return Verdict(None, f"{section} is not enabled")
+    if local not in config.local_nodes:
+        return Verdict(None, f"{local} is not a local node")
+    if target not in targets:
+        return Verdict(None, f"{target} is not in {section} targets")
+    return Verdict(text, section)
 
 
 class Refused(Exception):
@@ -497,6 +614,21 @@ class Gate:
                     upstream.writer.write(message.encode())
                     # Drain so a client flooding polls is paused, not buffered.
                     await upstream.writer.drain()
+                elif action == "command":
+                    assert login is not None
+                    verdict = judge_command(self.config, login, message.get("command"))
+                    if verdict.text is None:
+                        self.log_refused(message, login, source, verdict.reason)
+                        await send_reply(writer, "Error", action_id, verdict.reason)
+                        continue
+                    # Built fresh: only the checked text and the ActionID go upstream,
+                    # never other headers the client added.
+                    headers = [("Action", "Command"), ("Command", verdict.text)]
+                    if action_id is not None:
+                        headers.append(("ActionID", action_id))
+                    upstream.writer.write(Message(headers).encode())
+                    await upstream.writer.drain()
+                    self.log_allowed(login, source, verdict)
                 else:
                     reason = self.refusal_reason(message)
                     self.log_refused(message, login, source, reason)
@@ -535,9 +667,15 @@ class Gate:
         """The Message: text for an action the gate won't forward."""
         if not message.action:
             return "Missing action in request"
-        if message.action == "command":
-            return "Command not permitted by the gate"
         return f"Action {message.get('action')} not permitted by the gate"
+
+    @staticmethod
+    def log_allowed(login: Login, source: IpAddress, verdict: Verdict) -> None:
+        """Log one command sent to Asterisk, as the normalised text that was sent."""
+        log.info(
+            f"allowed: login={quote_for_log(login.name)} source={source}"
+            f" command={quote_for_log(verdict.text or '')} reason={quote_for_log(verdict.reason)}"
+        )
 
     @staticmethod
     def log_refused(message: Message | None, login: Login | None, source: IpAddress, reason: str) -> None:
@@ -546,6 +684,7 @@ class Gate:
         what = ""
         if message is not None:
             what = f" action={quote_for_log(message.get('action') or '')}"
+            # The client's own text, not normalised: a refusal is worth seeing as it was sent.
             command = message.get("command")
             if command is not None:
                 what += f" command={quote_for_log(command)}"

@@ -205,7 +205,7 @@ class PassThroughTests(GateTestCase):
 
 
 class RefusalTests(GateTestCase):
-    """Refusals use the write login: in #38 even a write login may send no command."""
+    """Refusals use the write login, with every action section off (none is in this config)."""
 
     async def assert_refused(self, raw: bytes, action_id: str | None = "r1") -> str:
         return await super().assert_refused(raw, action_id, "writer", WRITER_SECRET)

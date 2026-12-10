@@ -126,6 +126,9 @@ class FakeAmi:
             return f"Response: Success\r\n{echo}Node: 1999\r\nNode: 1998\r\n\r\n".encode()
         if action == "logoff":
             return f"Response: Goodbye\r\n{echo}Message: Thanks for all the fish.\r\n\r\n".encode()
+        if action == "command":
+            # Distinct from any gate refusal, so a test can tell a forwarded command by its reply.
+            return f"Response: Success\r\n{echo}Message: Command output follows\r\nOutput: fake ran it\r\n\r\n".encode()
         return f"Response: Error\r\n{echo}Message: Invalid/unknown command\r\n\r\n".encode()
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
