@@ -49,8 +49,9 @@ GENERAL_KEYS = {
 }
 LOGIN_KEYS = {"secret", "permit", "mode"}
 
-# app_rpt's ilink function codes the gate knows, and the config section that
-# enables each. A code missing here is refused whatever the config says.
+# app_rpt's ilink codes that take a target node, and the config section that
+# enables each. With a target, a code missing here is refused whatever the
+# config says; disconnect all (ilink 6, no target) is matched on its own.
 LINK_CODES = {
     "3": "connect",
     "13": "connect_permanent",
