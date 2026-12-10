@@ -432,13 +432,24 @@ class ConfigTests(unittest.IsolatedAsyncioTestCase):
         out = await self.assert_bad(text)
         self.assertNotIn("Hidden-S3cret", out)
 
+    # A comment after a secret is refused, not silently cut off the secret.
+    async def test_comment_after_the_upstream_secret_exits_non_zero(self) -> None:
+        out = await self.assert_bad(self.BASE.format(secret="upstream-Hidden-S3cret ; from manager.conf"), "upstream_secret")
+        self.assertNotIn("Hidden-S3cret", out)
+
+    async def test_comment_after_a_login_secret_exits_non_zero(self) -> None:
+        text = self.BASE.format(secret="x").replace(f"secret = {VIEWER_SECRET}\n", "secret = viewer-Hidden-S3cret ; note\n")
+        out = await self.assert_bad(text, "login:viewer", "secret")
+        self.assertNotIn("Hidden-S3cret", out)
+
 
 class InlineCommentTests(GateTestCase):
     def make_config(self, upstream_port: int) -> str:
         # Asterisk-style "; note" after a value is a comment; a ";" with no
-        # space before it stays part of the secret.
+        # space before it stays part of the value.
         return default_config(upstream_port).replace(
-            f"secret = {VIEWER_SECRET}\n", "secret = view;er ; the viewer's secret\n"
+            f"secret = {VIEWER_SECRET}\npermit = 127.0.0.1\n",
+            "secret = view;er\npermit = 127.0.0.1 ; this machine only\n",
         )
 
     async def test_semicolon_after_whitespace_starts_a_comment(self) -> None:

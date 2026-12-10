@@ -114,12 +114,13 @@ def _safe_parse_error(exc: configparser.Error) -> str:
     return f"unreadable ({type(exc).__name__})"
 
 
-def load_config(path: str) -> Config:
-    """Read and validate the config file, raising ConfigError on any problem."""
-    # Asterisk's own .conf files take "; comment" after a value, so sysops will
-    # too; configparser only treats it as a comment when whitespace precedes it.
+def _read_ini(path: str, inline_comments: bool) -> configparser.ConfigParser:
+    """Parse the file; with `inline_comments`, " ; note" after a value is dropped."""
     parser = configparser.ConfigParser(
-        interpolation=None, strict=True, empty_lines_in_values=False, inline_comment_prefixes=(";",)
+        interpolation=None,
+        strict=True,
+        empty_lines_in_values=False,
+        inline_comment_prefixes=(";",) if inline_comments else None,
     )
     try:
         with open(path, encoding="utf-8") as handle:
@@ -130,6 +131,30 @@ def load_config(path: str) -> Config:
         raise ConfigError(f"{path} is not UTF-8") from None
     except configparser.Error as exc:
         raise ConfigError(_safe_parse_error(exc)) from None
+    return parser
+
+
+def _refuse_comments_after_secrets(parsed: configparser.ConfigParser, raw: configparser.ConfigParser) -> None:
+    """Refuse a secret that a " ; comment" would cut short.
+
+    A secret copied from somewhere that allows " ;" inside it would otherwise
+    lose its tail without a word, leaving a shorter secret than the sysop meant.
+    """
+    for section in parsed.sections():
+        for key in ("secret", "upstream_secret"):
+            if parsed.has_option(section, key) and parsed[section][key] != raw[section][key]:
+                raise ConfigError(
+                    f"[{section}] {key}: a ' ;' comment follows the value; put comments on their own line"
+                    " (a secret can't contain ' ;')"
+                )
+
+
+def load_config(path: str) -> Config:
+    """Read and validate the config file, raising ConfigError on any problem."""
+    # Asterisk's own .conf files take "; comment" after a value, so sysops will
+    # too; configparser only treats it as a comment when whitespace precedes it.
+    parser = _read_ini(path, inline_comments=True)
+    _refuse_comments_after_secrets(parser, _read_ini(path, inline_comments=False))
 
     if not parser.has_section("general"):
         raise ConfigError("[general] section is missing")
