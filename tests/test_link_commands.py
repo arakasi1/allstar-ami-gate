@@ -17,19 +17,24 @@ from tests.harness import (
     run_gate_to_exit,
 )
 
-LINK_SECTIONS = ("connect", "connect_permanent", "disconnect")
+# The gate's action sections, duplicated on purpose: tests don't import the gate.
+# Link sections take targets; the rest take only `enabled`.
+LINK_SECTIONS = ("connect", "connect_permanent", "monitor", "monitor_permanent", "local_monitor", "disconnect")
+SWITCH_SECTIONS = ("disconnect_all", "dtmf", "uptime")
 
 
 def link_config(upstream_port: int, enabled: tuple[str, ...] = (), targets: str = "club, 1997") -> str:
-    """The default config plus local node 1999, a club group and every action section."""
+    """The default config plus local node 1999, club and outside lists, and every action section."""
     text = default_config(upstream_port).replace(
-        "[login:viewer]", "local_nodes = 1999\nclub = 1998, 1996\n\n[login:viewer]"
+        "[login:viewer]", "local_nodes = 1999\nclub = 1998, 1996\noutside = 1995\n\n[login:viewer]"
     )
     for section in LINK_SECTIONS:
         on = "yes" if section in enabled else "no"
         text += f"\n[{section}]\nenabled = {on}\ntargets = {targets}\n"
-    on = "yes" if "uptime" in enabled else "no"
-    return text + f"\n[uptime]\nenabled = {on}\n"
+    for section in SWITCH_SECTIONS:
+        on = "yes" if section in enabled else "no"
+        text += f"\n[{section}]\nenabled = {on}\n"
+    return text
 
 
 class LinkTestCase(GateTestCase):
@@ -95,8 +100,9 @@ class ConnectOnTests(LinkTestCase):
         for text in (
             "rpt cmd 1999 ilink 3 1998 1996",   # a trailing extra word
             "rpt cmd 1999 ilink 3",             # no target
-            "rpt cmd 1999 ilink 2 1998",        # monitor: not this gate's yet
-            "rpt cmd 1999 ilink 6",             # disconnect all: not this gate's yet
+            "rpt cmd 1999 ilink 2 1998",        # monitor: its section is off here
+            "rpt cmd 1999 ilink 6",             # disconnect all: its section is off here
+            "rpt cmd 1999 ilink 4 1998",        # command mode: no section allows it
             "RPT CMD 1999 ILINK 3 1998",        # matching is exact, case included
             "rpt cmd 1999 ilink 3 01998",       # node numbers compare as written
             "rpt cmd 1999 ilink 3 \uff11\uff19\uff19\uff18",  # full-width digits
@@ -134,6 +140,81 @@ class ConnectOnTests(LinkTestCase):
         )
 
 
+class MonitorOnTests(LinkTestCase):
+    ENABLED = ("monitor",)
+
+    async def test_write_login_monitors(self) -> None:
+        await self.assert_passed("rpt cmd 1999 ilink 2 1998", "rpt cmd 1999 ilink 2 1998")
+
+    async def test_other_link_codes_are_refused(self) -> None:
+        for code in ("3", "12", "8", "18"):
+            with self.subTest(code=code):
+                await self.assert_command_refused(f"rpt cmd 1999 ilink {code} 1998")
+
+
+class MonitorPermanentOnTests(LinkTestCase):
+    ENABLED = ("monitor_permanent",)
+
+    async def test_write_login_monitors_permanently(self) -> None:
+        await self.assert_passed("rpt cmd 1999 ilink 12 1998", "rpt cmd 1999 ilink 12 1998")
+
+    async def test_other_link_codes_are_refused(self) -> None:
+        for code in ("2", "13", "8", "18"):
+            with self.subTest(code=code):
+                await self.assert_command_refused(f"rpt cmd 1999 ilink {code} 1998")
+
+
+class LocalMonitorOnTests(LinkTestCase):
+    ENABLED = ("local_monitor",)
+
+    async def test_write_login_local_monitors_with_either_code(self) -> None:
+        for code in ("8", "18"):
+            with self.subTest(code=code):
+                await self.assert_passed(f"rpt cmd 1999 ilink {code} 1998", f"rpt cmd 1999 ilink {code} 1998")
+
+    async def test_other_link_codes_are_refused(self) -> None:
+        for code in ("2", "12", "3"):
+            with self.subTest(code=code):
+                await self.assert_command_refused(f"rpt cmd 1999 ilink {code} 1998")
+
+
+class OutsideTargetTests(LinkTestCase):
+    def make_config(self, upstream_port: int) -> str:
+        return link_config(upstream_port, ("connect",), targets="club, outside")
+
+    async def test_outside_node_on_the_list_is_allowed(self) -> None:
+        await self.assert_passed("rpt cmd 1999 ilink 3 1995", "rpt cmd 1999 ilink 3 1995")
+
+    async def test_club_node_is_still_allowed(self) -> None:
+        await self.assert_passed("rpt cmd 1999 ilink 3 1998", "rpt cmd 1999 ilink 3 1998")
+
+    async def test_node_on_no_list_is_refused(self) -> None:
+        reply = await self.assert_command_refused("rpt cmd 1999 ilink 3 1997")
+        self.assertEqual(header(reply, "message"), "1997 is not in connect targets")
+
+
+class OutsideAndExplicitTargetTests(LinkTestCase):
+    def make_config(self, upstream_port: int) -> str:
+        return link_config(upstream_port, ("connect",), targets="outside 1997")
+
+    async def test_outside_and_explicit_nodes_are_allowed(self) -> None:
+        for target in ("1995", "1997"):
+            with self.subTest(target=target):
+                await self.assert_passed(f"rpt cmd 1999 ilink 3 {target}", f"rpt cmd 1999 ilink 3 {target}")
+
+    async def test_club_node_is_refused_when_club_is_not_named(self) -> None:
+        reply = await self.assert_command_refused("rpt cmd 1999 ilink 3 1998")
+        self.assertEqual(header(reply, "message"), "1998 is not in connect targets")
+
+
+class OutsideNotTargetedTests(LinkTestCase):
+    ENABLED = ("connect",)
+
+    async def test_outside_node_is_refused_when_outside_is_not_named(self) -> None:
+        reply = await self.assert_command_refused("rpt cmd 1999 ilink 3 1995")
+        self.assertEqual(header(reply, "message"), "1995 is not in connect targets")
+
+
 class ConnectPermanentOnTests(LinkTestCase):
     ENABLED = ("connect_permanent",)
 
@@ -160,13 +241,142 @@ class DisconnectOnTests(LinkTestCase):
                 await self.assert_command_refused(f"rpt cmd 1999 ilink {code} 1998")
 
 
+class DisconnectAllOnTests(LinkTestCase):
+    ENABLED = ("disconnect_all",)
+
+    async def test_write_login_disconnects_all(self) -> None:
+        await self.assert_passed("rpt cmd  1999 ilink 6 ", "rpt cmd 1999 ilink 6")
+
+    async def test_disconnect_all_with_a_target_is_refused(self) -> None:
+        await self.assert_command_refused("rpt cmd 1999 ilink 6 1998")
+
+    async def test_disconnect_all_near_misses_are_refused(self) -> None:
+        for text in ("rpt cmd 1999 ilink 06", "rpt cmd 1999 ilink 6 6", "rpt cmd 1999 ilink", "rpt cmd ilink 6"):
+            with self.subTest(text=text):
+                await self.assert_command_refused(text)
+
+    async def test_disconnect_codes_are_refused(self) -> None:
+        for code in ("1", "11"):
+            with self.subTest(code=code):
+                await self.assert_command_refused(f"rpt cmd 1999 ilink {code} 1998")
+
+    async def test_disconnect_all_for_another_node_is_refused(self) -> None:
+        reply = await self.assert_command_refused("rpt cmd 1998 ilink 6")
+        self.assertEqual(header(reply, "message"), "1998 is not a local node")
+
+    async def test_read_login_is_refused_disconnect_all(self) -> None:
+        reply = await self.assert_command_refused("rpt cmd 1999 ilink 6", "viewer", VIEWER_SECRET)
+        self.assertEqual(header(reply, "message"), "login is read-only")
+
+    async def test_disconnect_all_is_logged_allowed_and_refused(self) -> None:
+        await self.assert_passed("rpt cmd 1999 ilink 6", "rpt cmd 1999 ilink 6")
+        await self.assert_command_refused("rpt cmd 1998 ilink 6")
+        out = await self.stop_gate()
+        self.assertIn('allowed: login="writer" source=127.0.0.1 command="rpt cmd 1999 ilink 6" reason="disconnect_all"', out)
+        self.assertIn(
+            'refused: login="writer" source=127.0.0.1 action="Command" command="rpt cmd 1998 ilink 6"'
+            ' reason="1998 is not a local node"',
+            out,
+        )
+
+
+class DisconnectOnlyTests(LinkTestCase):
+    ENABLED = ("disconnect",)
+
+    async def test_disconnect_on_does_not_allow_disconnect_all(self) -> None:
+        reply = await self.assert_command_refused("rpt cmd 1999 ilink 6")
+        self.assertEqual(header(reply, "message"), "disconnect_all is not enabled")
+
+
+class DtmfOnTests(LinkTestCase):
+    ENABLED = ("dtmf",)
+
+    async def test_write_login_sends_dtmf(self) -> None:
+        await self.assert_passed("rpt fun  1999 *31998", "rpt fun 1999 *31998")
+
+    async def test_every_dtmf_character_passes(self) -> None:
+        await self.assert_passed("rpt fun 1999 0123456789*#ABCD", "rpt fun 1999 0123456789*#ABCD")
+
+    async def test_32_digits_pass_and_33_are_refused(self) -> None:
+        await self.assert_passed("rpt fun 1999 " + "1" * 32, "rpt fun 1999 " + "1" * 32)
+        await self.assert_command_refused("rpt fun 1999 " + "1" * 33)
+
+    async def test_dtmf_near_misses_are_refused(self) -> None:
+        for text in (
+            "rpt fun 1999",              # no digits
+            "rpt fun 1999 *3 1998",      # a space inside the digits
+            "rpt fun 1999 *3a",          # lower-case a-d are not DTMF here
+            "rpt fun 1999 E",
+            "rpt fun 1999 \uff11",       # a full-width digit
+            "rpt fun 1999 1; core restart now",
+            "rpt fun 01999 1",
+            "RPT FUN 1999 1",
+        ):
+            with self.subTest(text=text):
+                await self.assert_command_refused(text)
+
+    async def test_dtmf_for_another_node_is_refused(self) -> None:
+        reply = await self.assert_command_refused("rpt fun 1998 *31998")
+        self.assertEqual(header(reply, "message"), "1998 is not a local node")
+
+    async def test_read_login_is_refused_dtmf(self) -> None:
+        reply = await self.assert_command_refused("rpt fun 1999 *31998", "viewer", VIEWER_SECRET)
+        self.assertEqual(header(reply, "message"), "login is read-only")
+
+    async def test_dtmf_does_not_allow_link_commands(self) -> None:
+        reply = await self.assert_command_refused("rpt cmd 1999 ilink 3 1998")
+        self.assertEqual(header(reply, "message"), "connect is not enabled")
+
+    async def test_dtmf_is_logged_allowed_and_refused(self) -> None:
+        await self.assert_passed("rpt fun 1999 *31998", "rpt fun 1999 *31998")
+        await self.assert_command_refused("rpt fun 1998 *31998")
+        out = await self.stop_gate()
+        self.assertIn('allowed: login="writer" source=127.0.0.1 command="rpt fun 1999 *31998" reason="dtmf"', out)
+        self.assertIn(
+            'refused: login="writer" source=127.0.0.1 action="Command" command="rpt fun 1998 *31998"'
+            ' reason="1998 is not a local node"',
+            out,
+        )
+
+
+class SeveralLocalNodesTests(LinkTestCase):
+    """One gate serving two nodes: each is a valid `<local>`, and nothing else is."""
+
+    def make_config(self, upstream_port: int) -> str:
+        text = link_config(upstream_port, ("connect", "disconnect_all", "dtmf"))
+        return text.replace("local_nodes = 1999\n", "local_nodes = 1999 1998\n")
+
+    async def test_each_local_node_is_accepted_in_every_command_shape(self) -> None:
+        for local in ("1999", "1998"):
+            for text in (f"rpt cmd {local} ilink 3 1997", f"rpt cmd {local} ilink 6", f"rpt fun {local} *31997"):
+                with self.subTest(text=text):
+                    await self.assert_passed(text, text)
+
+    async def test_any_other_node_is_refused_as_local(self) -> None:
+        for text in ("rpt cmd 1997 ilink 3 1998", "rpt cmd 1997 ilink 6", "rpt fun 1997 *31998"):
+            with self.subTest(text=text):
+                reply = await self.assert_command_refused(text)
+                self.assertEqual(header(reply, "message"), "1997 is not a local node")
+
+
 class AllOffTests(LinkTestCase):
     ENABLED = ()
 
-    async def test_every_link_command_is_refused_when_its_section_is_off(self) -> None:
-        for code, section in (("3", "connect"), ("13", "connect_permanent"), ("1", "disconnect"), ("11", "disconnect")):
-            with self.subTest(code=code):
-                reply = await self.assert_command_refused(f"rpt cmd 1999 ilink {code} 1998")
+    async def test_every_command_is_refused_when_its_section_is_off(self) -> None:
+        for text, section in (
+            ("rpt cmd 1999 ilink 3 1998", "connect"),
+            ("rpt cmd 1999 ilink 13 1998", "connect_permanent"),
+            ("rpt cmd 1999 ilink 2 1998", "monitor"),
+            ("rpt cmd 1999 ilink 12 1998", "monitor_permanent"),
+            ("rpt cmd 1999 ilink 8 1998", "local_monitor"),
+            ("rpt cmd 1999 ilink 18 1998", "local_monitor"),
+            ("rpt cmd 1999 ilink 1 1998", "disconnect"),
+            ("rpt cmd 1999 ilink 11 1998", "disconnect"),
+            ("rpt cmd 1999 ilink 6", "disconnect_all"),
+            ("rpt fun 1999 *31998", "dtmf"),
+        ):
+            with self.subTest(text=text):
+                reply = await self.assert_command_refused(text)
                 self.assertEqual(header(reply, "message"), f"{section} is not enabled")
 
     async def test_read_login_is_refused_a_command_whose_section_is_off(self) -> None:
@@ -190,23 +400,60 @@ class EnabledLeftOutTests(LinkTestCase):
         return link_config(upstream_port).replace("enabled = no\n", "")
 
     async def test_a_section_without_enabled_is_off(self) -> None:
-        reply = await self.assert_command_refused("rpt cmd 1999 ilink 3 1998")
-        self.assertEqual(header(reply, "message"), "connect is not enabled")
+        for text, section in (
+            ("rpt cmd 1999 ilink 3 1998", "connect"),
+            ("rpt cmd 1999 ilink 6", "disconnect_all"),
+            ("rpt fun 1999 1", "dtmf"),
+        ):
+            with self.subTest(text=text):
+                reply = await self.assert_command_refused(text)
+                self.assertEqual(header(reply, "message"), f"{section} is not enabled")
         await self.assert_command_refused("core show uptime", "viewer", VIEWER_SECRET)
 
 
+class NoActionSectionsTests(LinkTestCase):
+    def make_config(self, upstream_port: int) -> str:
+        return default_config(upstream_port).replace("[login:viewer]", "local_nodes = 1999\n\n[login:viewer]")
+
+    async def test_dtmf_is_off_when_its_section_is_left_out(self) -> None:
+        reply = await self.assert_command_refused("rpt fun 1999 *31998")
+        self.assertEqual(header(reply, "message"), "dtmf is not enabled")
+
+
+class AllButDtmfOnTests(LinkTestCase):
+    ENABLED = tuple(s for s in (*LINK_SECTIONS, *SWITCH_SECTIONS) if s != "dtmf")
+
+    async def test_dtmf_stays_off_with_every_other_section_on(self) -> None:
+        reply = await self.assert_command_refused("rpt fun 1999 *31998")
+        self.assertEqual(header(reply, "message"), "dtmf is not enabled")
+
+
 class EverythingOnTests(LinkTestCase):
-    ENABLED = (*LINK_SECTIONS, "uptime")
+    ENABLED = (*LINK_SECTIONS, *SWITCH_SECTIONS)
 
     async def test_dangerous_commands_are_refused_even_with_every_section_on(self) -> None:
-        for text in ("database put a b c", "rpt restart", "core restart now", "rpt fun 1999 *31998"):
+        for text in (
+            "database put a b c",
+            "rpt restart",
+            "core restart now",
+            "rpt cmd 1999 ilink 4 1998",
+            "rpt cmd 1999 ilink 5",
+            "rpt cmd 1999 ilink 6 1998",
+            "rpt cmd 1999 cop 1",
+            "rpt fun 1999 *31998; core restart now",
+        ):
             with self.subTest(text=text):
                 await self.assert_command_refused(text)
 
-    async def test_read_login_is_refused_every_link_command(self) -> None:
-        for code in ("3", "13", "1", "11"):
-            with self.subTest(code=code):
-                await self.assert_command_refused(f"rpt cmd 1999 ilink {code} 1998", "viewer", VIEWER_SECRET)
+    async def test_read_login_is_refused_every_command(self) -> None:
+        for text in (
+            *(f"rpt cmd 1999 ilink {code} 1998" for code in ("3", "13", "2", "12", "8", "18", "1", "11")),
+            "rpt cmd 1999 ilink 6",
+            "rpt fun 1999 *31998",
+        ):
+            with self.subTest(text=text):
+                reply = await self.assert_command_refused(text, "viewer", VIEWER_SECRET)
+                self.assertEqual(header(reply, "message"), "login is read-only")
 
     async def test_uptime_passes_for_any_login(self) -> None:
         for user, secret in (("viewer", VIEWER_SECRET), ("writer", WRITER_SECRET)):
@@ -257,10 +504,34 @@ class LinkConfigTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_bad(self.good().replace("club = 1998, 1996\n", ""), "club")
 
     async def test_unknown_target_word_exits_non_zero(self) -> None:
-        await self.assert_bad(self.good().replace("targets = club, 1997", "targets = everyone", 1), "everyone")
+        await self.assert_bad(self.good().replace("targets = club, 1997", "targets = everyone", 1), "everyone", "outside")
+
+    async def test_outside_target_without_an_outside_list_exits_non_zero(self) -> None:
+        text = self.good().replace("outside = 1995\n", "").replace("targets = club, 1997", "targets = outside", 1)
+        await self.assert_bad(text, "[connect]", "outside")
+
+    async def test_outside_target_in_a_section_that_is_off_is_still_checked(self) -> None:
+        text = self.good().replace("outside = 1995\n", "").replace("targets = club, 1997", "targets = outside", 2)
+        text = text.replace("targets = outside", "targets = club, 1997", 1)
+        await self.assert_bad(text, "[connect_permanent]", "outside")
+
+    async def test_bad_outside_node_number_exits_non_zero(self) -> None:
+        await self.assert_bad(self.good().replace("outside = 1995", "outside = 1995, abc"), "outside", "abc")
 
     async def test_bad_node_number_exits_non_zero(self) -> None:
         await self.assert_bad(self.good().replace("local_nodes = 1999", "local_nodes = 1999, 19x9"), "local_nodes")
+
+    async def test_switch_section_without_local_nodes_exits_non_zero(self) -> None:
+        for section in ("disconnect_all", "dtmf"):
+            with self.subTest(section=section):
+                text = link_config(5038, (section,)).replace("local_nodes = 1999\n", "")
+                await self.assert_bad(text, f"[{section}]", "local_nodes")
+
+    async def test_targets_in_a_switch_section_exits_non_zero(self) -> None:
+        for section in ("disconnect_all", "dtmf"):
+            with self.subTest(section=section):
+                text = self.good().replace(f"[{section}]\nenabled = no\n", f"[{section}]\nenabled = no\ntargets = club\n")
+                await self.assert_bad(text, f"[{section}]", "targets")
 
     async def test_targets_in_the_uptime_section_exits_non_zero(self) -> None:
         text = self.good().replace("[uptime]\nenabled = yes\n", "[uptime]\nenabled = yes\ntargets = club\n")

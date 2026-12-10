@@ -45,20 +45,39 @@ PASS_ANY = frozenset({"ping", "logoff", "events", "rptstatus", "rptlocalnodes"})
 LOGIN_NAME = re.compile(r"[A-Za-z0-9_.@-]+")
 GENERAL_KEYS = {
     "listen", "port", "upstream_host", "upstream_port", "upstream_username", "upstream_secret",
-    "local_nodes", "club",
+    "local_nodes", "club", "outside",
 }
 LOGIN_KEYS = {"secret", "permit", "mode"}
 
 # app_rpt's ilink function codes the gate knows, and the config section that
 # enables each. A code missing here is refused whatever the config says.
-LINK_CODES = {"3": "connect", "13": "connect_permanent", "1": "disconnect", "11": "disconnect"}
+LINK_CODES = {
+    "3": "connect",
+    "13": "connect_permanent",
+    "2": "monitor",
+    "12": "monitor_permanent",
+    # 8 is local monitor and 18 its permanent form; one switch covers both, as
+    # one covers disconnect's 1 and 11.
+    "8": "local_monitor",
+    "18": "local_monitor",
+    "1": "disconnect",
+    "11": "disconnect",
+}
 LINK_SECTIONS = frozenset(LINK_CODES.values())
+DISCONNECT_ALL_SECTION = "disconnect_all"
+DTMF_SECTION = "dtmf"
 UPTIME_SECTION = "uptime"
+# Sections that are only switched on or off: they take no targets.
+SWITCH_SECTIONS = frozenset({DISCONNECT_ALL_SECTION, DTMF_SECTION, UPTIME_SECTION})
 UPTIME_COMMANDS = frozenset({"core show uptime", "core show uptime seconds"})
 # ASCII digits only: \d and int() also accept other scripts' digits, which
 # would let a look-alike node number pass the check.
 NODE_NUMBER = re.compile(r"[0-9]+")
 LINK_COMMAND = re.compile(r"rpt cmd ([0-9]+) ilink ([0-9]+) ([0-9]+)")
+DISCONNECT_ALL_COMMAND = re.compile(r"rpt cmd ([0-9]+) ilink 6")
+# DTMF reaches the node's whole function table, ilink with any node included,
+# so the section has no targets to check: turning it on trusts the write logins.
+DTMF_COMMAND = re.compile(r"rpt fun ([0-9]+) ([0-9*#A-D]{1,32})")
 
 log = logging.getLogger("allstar-ami-gate")
 
@@ -103,9 +122,11 @@ class Config:
     upstream_secret: str = field(repr=False)
     logins: dict[str, Login] = field(default_factory=dict)
     local_nodes: frozenset[str] = frozenset()
-    # Only enabled link sections appear here, each with its expanded targets.
+    # Every action section that is on, link and switch sections alike.
+    enabled: frozenset[str] = frozenset()
+    # Exactly the enabled link sections appear here, each with its expanded
+    # targets, so a link section in `enabled` always has an entry.
     link_targets: dict[str, frozenset[str]] = field(default_factory=dict)
-    uptime: bool = False
 
 
 def _port(section: str, key: str, value: str) -> int:
@@ -185,28 +206,36 @@ def load_config(path: str) -> Config:
             raise ConfigError(f"[general] {key} is missing")
 
     local_nodes = _node_list("general", "local_nodes", general.get("local_nodes", ""))
-    club = _node_list("general", "club", general.get("club", ""))
+    groups = {
+        "club": _node_list("general", "club", general.get("club", "")),
+        "outside": _node_list("general", "outside", general.get("outside", "")),
+    }
 
     logins: dict[str, Login] = {}
     link_targets: dict[str, frozenset[str]] = {}
-    uptime = False
+    enabled: set[str] = set()
     for section in parser.sections():
         values = parser[section]
         if section == "general":
             continue
         if section in LINK_SECTIONS:
             _check_keys(section, values, {"enabled", "targets"})
-            targets = _targets(section, values.get("targets", ""), club)
+            targets = _targets(section, values.get("targets", ""), groups)
             if _enabled(section, values):
                 if not targets:
                     raise ConfigError(f"[{section}] is enabled but targets is missing")
                 if not local_nodes:
                     raise ConfigError(f"[{section}] is enabled but [general] local_nodes is missing")
                 link_targets[section] = targets
+                enabled.add(section)
             continue
-        if section == UPTIME_SECTION:
+        if section in SWITCH_SECTIONS:
             _check_keys(section, values, {"enabled"})
-            uptime = _enabled(section, values)
+            if _enabled(section, values):
+                # Uptime names no node; every other action is sent to a local one.
+                if section != UPTIME_SECTION and not local_nodes:
+                    raise ConfigError(f"[{section}] is enabled but [general] local_nodes is missing")
+                enabled.add(section)
             continue
         kind, _, name = section.partition(":")
         if kind != "login" or not LOGIN_NAME.fullmatch(name):
@@ -217,8 +246,8 @@ def load_config(path: str) -> Config:
 
     return Config(
         local_nodes=local_nodes,
+        enabled=frozenset(enabled),
         link_targets=link_targets,
-        uptime=uptime,
         listen=general["listen"].strip(),
         port=_port("general", "port", general.get("port", "5038")),
         upstream_host=general.get("upstream_host", "127.0.0.1").strip(),
@@ -258,18 +287,22 @@ def _node_list(section: str, key: str, value: str) -> frozenset[str]:
     return frozenset(nodes)
 
 
-def _targets(section: str, value: str, club: frozenset[str]) -> frozenset[str]:
-    """Expand a section's `targets`: `club` and node numbers, in any mix."""
+def _targets(section: str, value: str, groups: dict[str, frozenset[str]]) -> frozenset[str]:
+    """Expand a section's `targets`: `club`, `outside` and node numbers, in any mix.
+
+    `groups` maps each group name to its [general] node list.
+    """
     targets: set[str] = set()
     for item in _items(value):
-        if item.lower() == "club":
-            if not club:
-                raise ConfigError(f"[{section}] targets names club, but [general] club is missing")
-            targets |= club
+        group = item.lower()
+        if group in groups:
+            if not groups[group]:
+                raise ConfigError(f"[{section}] targets names {group}, but [general] {group} is missing")
+            targets |= groups[group]
         elif NODE_NUMBER.fullmatch(item):
             targets.add(item)
         else:
-            raise ConfigError(f"[{section}] targets: {item!r} is not 'club' or a node number")
+            raise ConfigError(f"[{section}] targets: {item!r} is not 'club', 'outside' or a node number")
     return frozenset(targets)
 
 
@@ -304,6 +337,22 @@ class Verdict:
     logged: bool = True
 
 
+def _node_command(text: str) -> tuple[str, str, str | None] | None:
+    """Match normalised text against the command shapes the gate knows.
+
+    Returns (section, local node, target or None), or None for anything else.
+    """
+    if match := LINK_COMMAND.fullmatch(text):
+        local, code, target = match.groups()
+        section = LINK_CODES.get(code)
+        return None if section is None else (section, local, target)
+    if match := DISCONNECT_ALL_COMMAND.fullmatch(text):
+        return DISCONNECT_ALL_SECTION, match[1], None
+    if match := DTMF_COMMAND.fullmatch(text):
+        return DTMF_SECTION, match[1], None
+    return None
+
+
 def judge_command(config: Config, login: Login, command: str | None) -> Verdict:
     """Decide whether a logged-in client's Command may reach Asterisk.
 
@@ -314,22 +363,20 @@ def judge_command(config: Config, login: Login, command: str | None) -> Verdict:
     if text in UPTIME_COMMANDS:
         # A dashboard polls uptime (SM-Elite every tenth poll), so it is a poll
         # like RptStatus, logged neither way; it is read-only either way.
-        if not config.uptime:
+        if UPTIME_SECTION not in config.enabled:
             return Verdict(None, "uptime is not enabled", logged=False)
         return Verdict(text, "uptime", logged=False)
-    match = LINK_COMMAND.fullmatch(text)
-    if match is None or match[2] not in LINK_CODES:
+    parsed = _node_command(text)
+    if parsed is None:
         return Verdict(None, "Command not permitted by the gate")
-    local, code, target = match.groups()
-    section = LINK_CODES[code]
+    section, local, target = parsed
     if login.mode != "write":
         return Verdict(None, "login is read-only")
-    targets = config.link_targets.get(section)
-    if targets is None:
+    if section not in config.enabled:
         return Verdict(None, f"{section} is not enabled")
     if local not in config.local_nodes:
         return Verdict(None, f"{local} is not a local node")
-    if target not in targets:
+    if target is not None and target not in config.link_targets[section]:
         return Verdict(None, f"{target} is not in {section} targets")
     return Verdict(text, section)
 
