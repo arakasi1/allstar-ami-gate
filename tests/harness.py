@@ -263,6 +263,7 @@ class GateProcess:
         self.process: asyncio.subprocess.Process | None = None
         self.port = 0
         self._lines: list[str] = []
+        self._new_line = asyncio.Event()
         self._reader: asyncio.Task | None = None
 
     async def start(self) -> None:
@@ -285,6 +286,36 @@ class GateProcess:
         assert self.process and self.process.stdout
         async for line in self.process.stdout:
             self._lines.append(line.decode("utf-8", "replace"))
+            self._new_line.set()
+        self._new_line.set()  # EOF: wake a waiting reload so it can fail at once
+
+    async def reload(self, config_text: str) -> str:
+        """Rewrite the config, send SIGHUP as systemd's reload does, and return the reload's log line.
+
+        Only lines printed after the signal count, so a second reload can't
+        match the first one's line.
+        """
+        self.config_path.write_text(config_text)
+        return await self.signal_reload()
+
+    async def signal_reload(self) -> str:
+        """Send SIGHUP without touching the file, and return the reload's log line."""
+        assert self.process is not None
+        seen = len(self._lines)
+        self.process.send_signal(signal.SIGHUP)
+
+        async def outcome() -> str:
+            nonlocal seen
+            while True:
+                for line in self._lines[seen:]:
+                    if "reloaded" in line or "reload failed" in line:
+                        return line
+                seen = len(self._lines)
+                if self._reader is not None and self._reader.done():
+                    raise RuntimeError(f"gate exited during reload: {''.join(self._lines)}")
+                self._new_line.clear()
+                await self._new_line.wait()
+        return await asyncio.wait_for(outcome(), TIMEOUT)
 
     async def stop(self) -> str:
         """Stop the gate with SIGTERM and return everything it printed."""

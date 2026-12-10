@@ -584,8 +584,28 @@ class Gate:
     """Accepts dashboard connections and runs one session per client."""
 
     def __init__(self, config: Config) -> None:
+        # Swapped whole on reload. Every decision reads it when it is made, so
+        # open sessions follow a new config from their next action.
         self.config = config
+        # A reload can't rebind the server, so it keeps these from the start.
+        self.listening_on = (config.listen, config.port)
         self.writers: set[asyncio.StreamWriter] = set()
+
+    def reload(self, path: str) -> None:
+        """Reread the config file; on any error keep the current config and log why.
+
+        The tests wait for "reloaded" or "reload failed" in these log lines.
+        """
+        try:
+            config = load_config(path)
+        except ConfigError as exc:
+            log.error(f"reload failed, keeping the old config: config error: {exc}")
+            return
+        if (config.listen, config.port) != self.listening_on:
+            listen, port = self.listening_on
+            log.warning(f"reload: listen and port changes need a restart; still listening as {listen} port {port}")
+        self.config = config
+        log.info(f"reloaded: {path}")
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """Run one client session until either side closes."""
@@ -662,6 +682,12 @@ class Gate:
                         await send_reply(writer, "Error", action_id, "Authentication Required")
                     continue
 
+                assert login is not None
+                login, ended = self.recheck(login, source)
+                if ended:
+                    log.warning(f"closed: login={quote_for_log(login.name)} source={source} reason={quote_for_log(ended)}")
+                    await send_reply(writer, "Error", action_id, "Login no longer valid")
+                    return
                 if action == "login":
                     await send_reply(writer, "Error", action_id, "Already logged in")
                 elif action in PASS_ANY:
@@ -669,7 +695,6 @@ class Gate:
                     # Drain so a client flooding polls is paused, not buffered.
                     await upstream.writer.drain()
                 elif action == "command":
-                    assert login is not None
                     verdict = judge_command(self.config, login, message.get("command"))
                     if verdict.text is None:
                         if verdict.logged:
@@ -698,6 +723,22 @@ class Gate:
                 upstream.close()
             writer.close()
             self.writers.discard(writer)
+
+    def recheck(self, login: Login, source: IpAddress) -> tuple[Login, str | None]:
+        """The session's login as the current config has it, or why the session must end.
+
+        A reload may remove a login, rotate its secret (say, after a leak) or
+        drop the session's source from its permit; each ends the session. A
+        changed mode simply applies.
+        """
+        current = self.config.logins.get(login.name)
+        if current is None:
+            return login, "login removed on reload"
+        if current.secret != login.secret:
+            return login, "secret changed on reload"
+        if not current.permits(source):
+            return login, "source not permitted after reload"
+        return current, None
 
     def authenticate(self, message: Message, source: IpAddress) -> Login | None:
         """Check a client Login against the gate's own logins; log the outcome when refused."""
@@ -767,18 +808,20 @@ class Gate:
             writer.close()
 
 
-async def serve(config: Config) -> None:
-    """Listen until SIGTERM or SIGINT."""
+async def serve(config: Config, path: str) -> None:
+    """Listen until SIGTERM or SIGINT; reload the config from `path` on SIGHUP."""
     gate = Gate(config)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+    # Before "listening on": until it is set, SIGHUP's default action kills the gate.
+    loop.add_signal_handler(signal.SIGHUP, gate.reload, path)
     server = await asyncio.start_server(gate.handle, config.listen, config.port, limit=STREAM_LIMIT)
     for sock in server.sockets:
         host, port = sock.getsockname()[:2]
         shown = f"[{host}]" if ":" in host else host
         log.info(f"listening on {shown}:{port}")
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop.set)
     await stop.wait()
     server.close()
     gate.close_all()
@@ -791,6 +834,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AMI proxy for AllStarLink nodes.")
     parser.add_argument("--config", default="/etc/allstar-ami-gate/gate.conf", help="config file path")
     args = parser.parse_args(argv)
+    # Until serve() installs the reload handler, an early `systemctl reload`
+    # would kill the gate; ignore it instead.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(levelname)s: %(message)s")
     try:
         config = load_config(args.config)
@@ -798,7 +844,7 @@ def main(argv: list[str] | None = None) -> int:
         log.error(f"config error: {exc}")
         return 2
     try:
-        asyncio.run(serve(config))
+        asyncio.run(serve(config, args.config))
     except OSError as exc:
         log.error(f"cannot listen on {config.listen}:{config.port}: {exc.strerror}")
         return 1
