@@ -178,6 +178,12 @@ class AllOffTests(LinkTestCase):
             with self.subTest(text=text):
                 await self.assert_command_refused(text, "viewer", VIEWER_SECRET)
 
+    async def test_refused_uptime_is_a_poll_and_not_logged(self) -> None:
+        # SM-Elite asks every tenth poll; with the section off that would be a warning forever.
+        await self.assert_command_refused("core show uptime seconds", "viewer", VIEWER_SECRET)
+        out = await self.stop_gate()
+        self.assertNotIn("uptime", out)
+
 
 class EnabledLeftOutTests(LinkTestCase):
     def make_config(self, upstream_port: int) -> str:
@@ -213,10 +219,10 @@ class EverythingOnTests(LinkTestCase):
             with self.subTest(text=text):
                 await self.assert_command_refused(text, "viewer", VIEWER_SECRET)
 
-    async def test_allowed_uptime_is_logged(self) -> None:
+    async def test_allowed_uptime_is_a_poll_and_not_logged(self) -> None:
         await self.assert_passed("core show uptime seconds", "core show uptime seconds", "viewer", VIEWER_SECRET)
         out = await self.stop_gate()
-        self.assertIn('allowed: login="viewer" source=127.0.0.1 command="core show uptime seconds" reason="uptime"', out)
+        self.assertNotIn("uptime", out)
 
 
 class LinkConfigTests(unittest.IsolatedAsyncioTestCase):

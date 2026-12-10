@@ -294,10 +294,14 @@ def _load_login(section: str, name: str, values: configparser.SectionProxy) -> L
 
 @dataclass(frozen=True)
 class Verdict:
-    """The gate's decision on one Command: `text` is what to send, or None to refuse."""
+    """The gate's decision on one Command: `text` is what to send, or None to refuse.
+
+    `logged` is False for polls, which would otherwise flood the log.
+    """
 
     text: str | None
     reason: str
+    logged: bool = True
 
 
 def judge_command(config: Config, login: Login, command: str | None) -> Verdict:
@@ -308,9 +312,11 @@ def judge_command(config: Config, login: Login, command: str | None) -> Verdict:
     """
     text = " ".join((command or "").split())
     if text in UPTIME_COMMANDS:
+        # A dashboard polls uptime (SM-Elite every tenth poll), so it is a poll
+        # like RptStatus, logged neither way; it is read-only either way.
         if not config.uptime:
-            return Verdict(None, "uptime is not enabled")
-        return Verdict(text, "uptime")
+            return Verdict(None, "uptime is not enabled", logged=False)
+        return Verdict(text, "uptime", logged=False)
     match = LINK_COMMAND.fullmatch(text)
     if match is None or match[2] not in LINK_CODES:
         return Verdict(None, "Command not permitted by the gate")
@@ -618,7 +624,8 @@ class Gate:
                     assert login is not None
                     verdict = judge_command(self.config, login, message.get("command"))
                     if verdict.text is None:
-                        self.log_refused(message, login, source, verdict.reason)
+                        if verdict.logged:
+                            self.log_refused(message, login, source, verdict.reason)
                         await send_reply(writer, "Error", action_id, verdict.reason)
                         continue
                     # Built fresh: only the checked text and the ActionID go upstream,
@@ -628,7 +635,8 @@ class Gate:
                         headers.append(("ActionID", action_id))
                     upstream.writer.write(Message(headers).encode())
                     await upstream.writer.drain()
-                    self.log_allowed(login, source, verdict)
+                    if verdict.logged:
+                        self.log_allowed(login, source, verdict)
                 else:
                     reason = self.refusal_reason(message)
                     self.log_refused(message, login, source, reason)
