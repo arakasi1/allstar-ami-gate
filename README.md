@@ -1,2 +1,230 @@
 # allstar-ami-gate
-A per-node AMI filtering proxy for AllStarLink 3: lets a dashboard link and unlink a node without the AMI 'command' class reaching anything else
+
+A per-node AMI filtering proxy for AllStarLink 3. It lets a dashboard link and unlink a node
+without the AMI `command` class reaching anything else.
+
+## The problem
+
+Dashboards such as SM-Elite and Allmon3 talk to a node through Asterisk's Manager Interface
+(AMI). Watching a node needs little: `RptStatus` and `RptLocalNodes` plus events. Telling the
+node to link is different. app_rpt has no AMI action for linking; it registers only
+`RptStatus` and `RptLocalNodes`. A dashboard therefore links by sending a CLI command:
+
+```
+Action: Command
+Command: rpt cmd 1999 ilink 3 1998
+```
+
+That needs `write = command` in `manager.conf`, and `write = command` runs **any** CLI command:
+`core restart now`, `module unload`, dialplan changes, everything. `manager.conf` can't narrow
+it to one command. Anyone who gets that login, or a foothold on the machine that holds it, owns
+the node.
+
+## What the gate does
+
+The gate sits where dashboards expect Asterisk: on the node's own address, port 5038. It holds
+the node's only command-capable AMI login, on loopback, where nothing else can reach it.
+Dashboards log in to the gate with logins that exist only in the gate's config. For each
+dashboard session the gate opens its own session to Asterisk with its upstream login. A
+dashboard's login is never forwarded, and the upstream secret never leaves the gate.
+
+Every message is parsed and checked; only what passes is re-sent to Asterisk. Asterisk's
+replies and events come back unchanged.
+
+| Request | Allowed when |
+|---|---|
+| `Ping`, `Logoff`, `Events`, `RptStatus`, `RptLocalNodes` | any logged-in login |
+| `Command: core show uptime` and `core show uptime seconds` | `[uptime]` is on (any login) |
+| `Command: rpt cmd <node> ilink <code> <target>`, codes 3, 13, 2, 12, 8, 18, 1, 11 | write login, that code's section is on, `<target>` is in its `targets` |
+| `Command: rpt cmd <node> ilink 6` (disconnect all) | write login, `[disconnect_all]` is on |
+| `Command: rpt fun <node> <digits>` (DTMF: 0–9 `*` `#` A–D, at most 32) | write login, `[dtmf]` is on |
+| anything else: other actions, other CLI commands | never |
+
+`<node>` must be one of the config's `local_nodes`. A read login is refused every command,
+even one that is turned on. Every action is off until the config turns it on.
+
+A refusal is an ordinary AMI error (`Response: Error` with a `Message:` saying why, and the
+request's `ActionID`), so dashboards handle it as they would any failed command.
+
+The gate also refuses a CR or LF inside a header value, a repeated `Action` or `Command`
+header, and oversized messages. Header names match without regard to case. Runs of whitespace
+in a command collapse to one space before matching, and only that collapsed text is sent to
+Asterisk, so what was checked is exactly what runs.
+
+The gate has no TLS. Run it on a private network or a tailnet, which carries the encryption.
+
+## Requirements
+
+- An AllStarLink 3 node (Asterisk with app_rpt).
+- Python 3.11 or later, standard library only. The tests pass on 3.11, 3.12 and 3.13, which
+  covers Debian 12 and 13. There is nothing to `pip install`.
+- systemd, for the included unit.
+
+## Install
+
+From a copy of this repository on the node:
+
+```bash
+# The program
+sudo install -m 755 allstar_ami_gate.py /usr/local/bin/allstar-ami-gate
+
+# An unprivileged user to run it
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin allstar-ami-gate
+
+# The config: readable by that user, no one else
+sudo install -d -m 750 -o root -g allstar-ami-gate /etc/allstar-ami-gate
+sudo install -m 640 -o root -g allstar-ami-gate gate.conf.example /etc/allstar-ami-gate/gate.conf
+
+# The service
+sudo install -m 644 allstar-ami-gate.service /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+Then edit the config, move Asterisk's AMI to loopback, add the upstream login (both below),
+and start the gate:
+
+```bash
+sudo systemctl enable --now allstar-ami-gate
+journalctl -u allstar-ami-gate
+```
+
+The journal should show `listening on <address>:5038`.
+
+The unit runs the gate as `allstar-ami-gate` with no capabilities and a read-only view of the
+system, restarts it if it fails, and sends SIGHUP on `systemctl reload`. At boot the node's
+tailnet address may not exist yet. The gate then exits 1 because it can't listen, and systemd
+retries every 5 seconds until it can. A bad config exits 2 and is not retried: fix the file and
+start the gate again.
+
+## Configure
+
+`gate.conf.example` is the guide. Every section and setting has a comment saying what it does
+and when to turn it on. As shipped, everything is off: dashboards can log in and poll, and
+every command is refused.
+
+In short:
+
+- `[general]`: where the gate listens (`listen`, `port`), how it reaches Asterisk
+  (`upstream_host`, `upstream_port`, `upstream_username`, `upstream_secret`), the node or nodes
+  it serves (`local_nodes`), and two named groups of nodes, `club` and `outside`.
+- `[login:NAME]`: one per dashboard or person, with `secret`, `permit` (the addresses or
+  networks it may connect from) and `mode` (`read` or `write`).
+- One section per action: `connect`, `connect_permanent`, `monitor`, `monitor_permanent`,
+  `local_monitor`, `disconnect`, `disconnect_all`, `dtmf`, `uptime`. Each has `enabled`
+  (`yes` or `no`). The link sections also take `targets`: `club`, `outside` and node numbers,
+  in any mix.
+
+Put every comment on a line of its own. The gate refuses a `; comment` after a secret, because
+a secret could itself contain ` ;` and would otherwise be cut short without a word.
+
+**DTMF is the exception to the target checks.** `rpt fun` reaches the node's whole function
+table, including ilink to any node, and the gate can't check a target hidden in the digits.
+Turning `[dtmf]` on trusts every write login with every function the node has.
+
+Replace every `CHANGE-ME` secret before starting the gate. The gate doesn't check for them.
+
+## Move Asterisk's AMI to loopback
+
+The gate listens on the node's own address, port 5038; Asterisk's AMI moves to
+127.0.0.1:5038. The two don't collide because they bind different addresses. In
+`/etc/asterisk/manager.conf`:
+
+```ini
+[general]
+enabled = yes
+port = 5038
+bindaddr = 127.0.0.1
+```
+
+Set the gate's `listen` to the node's address (its tailnet address, say) and `port` to 5038.
+Programs on the node itself that reach the AMI at 127.0.0.1 keep working; one set to the node's
+other address must move to 127.0.0.1.
+
+## The upstream AMI login
+
+Add one login to `manager.conf` for the gate. Its name and secret go in the gate's
+`upstream_username` and `upstream_secret`:
+
+```ini
+[allstar-ami-gate]
+secret = <a long random secret>
+deny = 0.0.0.0/0.0.0.0
+permit = 127.0.0.1/255.255.255.255
+read = call
+write = command
+```
+
+- `write = command` lets the gate send the commands it has approved. This is the class that
+  runs anything, which is why only the gate holds it, and only on loopback.
+- `RptStatus`, `RptLocalNodes`, `Ping`, `Events` and `Logoff` need no class.
+- `read = call` has been enough for Allmon3's node card (links and keyed state). If a
+  dashboard behind the gate misses events, add the class it needs. The gate passes every event
+  Asterisk sends to every logged-in dashboard, read logins included, so add only what a
+  dashboard needs.
+
+Load the change with `sudo asterisk -rx "manager reload"`, which should reread `manager.conf`
+and rebind the listener. Check with `sudo ss -ltnp | grep 5038` that Asterisk is on 127.0.0.1;
+if it isn't, restart Asterisk. Then start or restart the gate.
+
+Point each dashboard at the node's address, port 5038, with its gate login.
+
+## Reload
+
+`sudo systemctl reload allstar-ami-gate` sends SIGHUP, and the gate rereads its config without
+dropping anyone:
+
+- Open sessions follow the new rules from their next action. A login whose `mode` changed gets
+  the new mode.
+- A login that was removed, was given a new secret, or whose `permit` no longer covers the
+  session's address loses that session, and its session to Asterisk, as soon as the reload
+  lands. Changing a secret is how to lock out a leaked one.
+- A change to `listen` or `port` needs a restart (`systemctl restart`). The gate logs a
+  warning and applies the rest of the file.
+- A change to the `upstream_*` settings reaches new sessions only.
+- If the new file is bad, the gate keeps the old config and logs why.
+
+`systemctl reload` reports success either way. Check the journal for `reloaded:` or
+`reload failed`.
+
+SIGHUP that arrives while the gate is still starting is ignored, so an early reload can't stop
+it.
+
+## Logging
+
+The gate logs to stderr, one line per event in the form `LEVEL: message`; under systemd it lands
+in the journal (`journalctl -u allstar-ami-gate`). It logs every login, every reload, and every command it
+allows or refuses except polls: `RptStatus`, `Ping`, uptime and the like are not logged,
+whether allowed or refused. Secrets never are. Client text is quoted, so it can't forge other fields.
+
+```
+INFO: listening on 192.0.2.10:5038
+INFO: login accepted: login="operator" source=192.0.2.21 mode=write
+INFO: allowed: login="operator" source=192.0.2.21 command="rpt cmd 1999 ilink 3 1998" reason="connect"
+WARNING: refused: login="operator" source=192.0.2.21 action="Command" command="rpt cmd 1999 ilink 3 1995" reason="1995 is not in connect targets"
+WARNING: refused: login="operator" source=192.0.2.21 action="Command" command="core restart now" reason="Command not permitted by the gate"
+WARNING: refused: login="viewer" source=192.0.2.20 action="Command" command="rpt cmd 1999 ilink 3 1998" reason="login is read-only"
+WARNING: login refused: login="viewer" source=192.0.2.20 reason=wrong secret
+ERROR: reload failed, keeping the old config: config error: [login:viewer] unknown setting: bogus
+INFO: reloaded: /etc/allstar-ami-gate/gate.conf
+```
+
+If a dashboard misbehaves behind the gate, its `refused:` lines show what it asked for.
+
+Exit codes: 2 for a bad config at start, 1 if the gate can't listen, 0 after a clean stop.
+
+## Testing
+
+```bash
+python3 -m unittest
+```
+
+The tests need no node and no network. Each starts a real gate process in front of a fake
+Asterisk AMI on loopback, connects as a dashboard would, and checks only what the dashboard got
+back and what reached the fake. A few tests connect from 127.0.0.2 as a second source address;
+they skip themselves where that address can't be used.
+
+Never point the gate or the tests at a live node while developing; use a throwaway one.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

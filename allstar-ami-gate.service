@@ -1,0 +1,49 @@
+[Unit]
+Description=allstar-ami-gate: AMI proxy for an AllStarLink node
+Documentation=https://github.com/arakasi1/allstar-ami-gate
+# The gate opens a session to Asterisk for each dashboard that logs in, so it
+# can start before Asterisk; it only needs its own listen address to exist.
+Wants=network-online.target
+After=network-online.target asterisk.service
+
+[Service]
+Type=exec
+User=allstar-ami-gate
+Group=allstar-ami-gate
+ExecStart=/usr/bin/python3 -I /usr/local/bin/allstar-ami-gate --config /etc/allstar-ami-gate/gate.conf
+# Rereads the config without dropping sessions. A rejected file keeps the old
+# rules and logs "reload failed", so check the journal after a reload.
+ExecReload=/bin/kill -HUP $MAINPID
+
+# At boot a tailnet address may not exist yet, and the gate exits 1 when it
+# can't listen: keep retrying until it does. A bad config exits 2; retrying
+# that won't help, so it stays down until the file is fixed.
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+
+# The gate only listens on one port and talks to Asterisk on loopback.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
