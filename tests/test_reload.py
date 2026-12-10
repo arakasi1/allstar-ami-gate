@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from tests.harness import (
+    TIMEOUT,
     UPSTREAM_SECRET,
     VIEWER_SECRET,
     WRITER_SECRET,
@@ -44,15 +47,12 @@ class ReloadTestCase(GateTestCase):
         self.assertEqual(header(reply, "actionid"), "c1", reply)
         self.assertNotIn(f"Command: {text}", "".join(upstream.messages()))
 
-    async def assert_session_ended(self, client: AmiClient, upstream: FakeConnection) -> str:
-        """The open session's next action is refused, the gate closes it, and nothing reached Asterisk."""
+    async def assert_session_ended(self, client: AmiClient, upstream: FakeConnection) -> None:
+        """The reload itself closed the session and its upstream, with no action from the client."""
         before = len(upstream.messages())
-        reply = await client.request(("Action", "Ping"), ("ActionID", "p1"))
-        self.assertEqual(header(reply, "response"), "Error", reply)
-        self.assertEqual(header(reply, "actionid"), "p1", reply)
         self.assertTrue(await client.closed())
+        await asyncio.wait_for(upstream.closed.wait(), TIMEOUT)
         self.assertEqual(len(upstream.messages()), before)
-        return reply
 
 
 class SectionChangeTests(ReloadTestCase):
@@ -108,8 +108,7 @@ class LoginChangeTests(ReloadTestCase):
         text = text[: text.index("[login:writer]")] + text[text.index("\n[connect]") :]
         await self.gate.reload(text)
 
-        reply = await self.assert_session_ended(client, upstream)
-        self.assertIn("no longer valid", header(reply, "message") or "")
+        await self.assert_session_ended(client, upstream)
         again = await self.client()
         self.assertEqual(header(await again.login("writer", WRITER_SECRET), "response"), "Error")
         out = await self.stop_gate()
@@ -136,11 +135,42 @@ class LoginChangeTests(ReloadTestCase):
         out = await self.stop_gate()
         self.assertIn('reason="source not permitted after reload"', out)
 
-    async def test_an_unchanged_login_keeps_its_session(self) -> None:
-        client, upstream = await self.logged_in()
+    async def test_a_session_that_only_listens_for_events_is_cut_off_by_the_reload(self) -> None:
+        client, upstream = await self.logged_in("writer", WRITER_SECRET)
+        upstream.send(b"Event: RPT_LINKS\r\nNode: 1999\r\n\r\n")
+        self.assertEqual(header(await client.read(), "event"), "RPT_LINKS")
+
+        await self.gate.reload(self.config().replace(WRITER_SECRET, "rotated-S3cret"))
+
+        await self.assert_session_ended(client, upstream)
+
+    async def test_a_login_revoked_while_asterisk_answers_is_refused(self) -> None:
+        self.fake.login_released.clear()
+        client = await self.client()
+        client.send(("Action", "Login"), ("Username", "writer"), ("Secret", WRITER_SECRET), ("ActionID", "login-1"))
+        upstream = await self.fake.wait_connection(0)
+        await self.gate.reload(self.config().replace(WRITER_SECRET, "rotated-S3cret"))
+        self.fake.login_released.set()
+
+        reply = await client.read()
+        self.assertEqual(header(reply, "response"), "Error", reply)
+        self.assertEqual(header(reply, "actionid"), "login-1", reply)
+        self.assertTrue(await client.closed())
+        await asyncio.wait_for(upstream.closed.wait(), TIMEOUT)
+        out = await self.stop_gate()
+        self.assertIn('login refused: login="writer" source=127.0.0.1 reason="secret changed on reload"', out)
+        self.assertNotIn("login accepted", out)
+
+    async def test_an_unchanged_login_keeps_its_session_while_another_is_cut_off(self) -> None:
+        viewer, viewer_upstream = await self.logged_in()
+        writer, writer_upstream = await self.logged_in("writer", WRITER_SECRET)
         # Only the writer's block changes; the viewer's session must carry on.
-        await self.gate.reload(self.config().replace("mode = write", "mode = read"))
-        await self.sync(client, upstream)
+        await self.gate.reload(self.config().replace(WRITER_SECRET, "rotated-S3cret"))
+
+        await self.assert_session_ended(writer, writer_upstream)
+        await self.sync(viewer, viewer_upstream)
+        self.assertFalse(viewer_upstream.closed.is_set())
+        self.assertEqual(len(self.fake.connections), 2)
 
 
 class BadReloadTests(ReloadTestCase):

@@ -82,6 +82,9 @@ class FakeAmi:
         self.connections: list[FakeConnection] = []
         self.new_connection = asyncio.Event()
         self.accept_login = True
+        # Clear to hold every Login reply until it is set again.
+        self.login_released = asyncio.Event()
+        self.login_released.set()
         self.server: asyncio.base_events.Server | None = None
         self.port = 0
 
@@ -147,8 +150,10 @@ class FakeAmi:
                 while b"\r\n\r\n" in buffer:
                     raw, buffer = buffer.split(b"\r\n\r\n", 1)
                     text = raw.decode("utf-8", "replace")
-                    writer.write(self.reply(text))
                     action = (header(text, "action") or "").lower()
+                    if action == "login":
+                        await self.login_released.wait()
+                    writer.write(self.reply(text))
                     if action == "logoff" or (action == "login" and b"Error" in self.reply(text)):
                         await writer.drain()
                         writer.close()

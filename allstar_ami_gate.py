@@ -580,6 +580,14 @@ class Upstream:
         self.writer.close()
 
 
+@dataclass
+class Session:
+    """A logged-in client, as a reload needs to see it."""
+
+    login: Login
+    source: IpAddress
+
+
 class Gate:
     """Accepts dashboard connections and runs one session per client."""
 
@@ -590,6 +598,7 @@ class Gate:
         # A reload can't rebind the server, so it keeps these from the start.
         self.listening_on = (config.listen, config.port)
         self.writers: set[asyncio.StreamWriter] = set()
+        self.sessions: dict[asyncio.StreamWriter, Session] = {}
 
     def reload(self, path: str) -> None:
         """Reread the config file; on any error keep the current config and log why.
@@ -605,6 +614,20 @@ class Gate:
             listen, port = self.listening_on
             log.warning(f"reload: listen and port changes need a restart; still listening as {listen} port {port}")
         self.config = config
+        # Revoked sessions are closed now, not at their next action: a client
+        # that only listens for events may never send one.
+        for writer, session in list(self.sessions.items()):
+            current, ended = self.recheck(session.login, session.source)
+            if ended:
+                log.warning(
+                    f"closed: login={quote_for_log(session.login.name)} source={session.source}"
+                    f" reason={quote_for_log(ended)}"
+                )
+                del self.sessions[writer]
+                # The session's read then sees EOF and its cleanup closes the upstream.
+                writer.close()
+            else:
+                session.login = current
         log.info(f"reloaded: {path}")
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -670,6 +693,16 @@ class Gate:
                             )
                             await send_reply(writer, "Error", action_id, "Asterisk is not available")
                             return
+                        # A reload may have revoked the login while Asterisk answered.
+                        login, ended = self.recheck(login, source)
+                        if ended:
+                            log.warning(
+                                f"login refused: login={quote_for_log(login.name)} source={source}"
+                                f" reason={quote_for_log(ended)}"
+                            )
+                            await send_reply(writer, "Error", action_id, "Authentication failed")
+                            return
+                        self.sessions[writer] = Session(login, source)
                         log.info(f"login accepted: login={quote_for_log(login.name)} source={source} mode={login.mode}")
                         await send_reply(writer, "Success", action_id, "Authentication accepted")
                         relay = asyncio.create_task(self.relay(upstream, writer))
@@ -682,12 +715,12 @@ class Gate:
                         await send_reply(writer, "Error", action_id, "Authentication Required")
                     continue
 
-                assert login is not None
-                login, ended = self.recheck(login, source)
-                if ended:
-                    log.warning(f"closed: login={quote_for_log(login.name)} source={source} reason={quote_for_log(ended)}")
-                    await send_reply(writer, "Error", action_id, "Login no longer valid")
+                # A reload keeps this current (a changed mode applies) or ends the
+                # session; then anything the client had already sent is dropped.
+                session = self.sessions.get(writer)
+                if session is None:
                     return
+                login = session.login
                 if action == "login":
                     await send_reply(writer, "Error", action_id, "Already logged in")
                 elif action in PASS_ANY:
@@ -723,9 +756,10 @@ class Gate:
                 upstream.close()
             writer.close()
             self.writers.discard(writer)
+            self.sessions.pop(writer, None)
 
     def recheck(self, login: Login, source: IpAddress) -> tuple[Login, str | None]:
-        """The session's login as the current config has it, or why the session must end.
+        """The login as the current config has it, or why its session must end.
 
         A reload may remove a login, rotate its secret (say, after a leak) or
         drop the session's source from its permit; each ends the session. A
