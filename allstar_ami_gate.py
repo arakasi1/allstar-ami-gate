@@ -22,6 +22,7 @@ import re
 import signal
 import sys
 from dataclasses import dataclass, field
+from typing import Literal, cast
 
 GREETING = b"Asterisk Call Manager/5.0.0\r\n"
 # Asterisk's manager reads each line into a 1025-byte buffer and drops longer
@@ -37,9 +38,9 @@ UPSTREAM_TIMEOUT = 8.0
 LOGIN_DEADLINE = 30.0
 MAX_MESSAGES_BEFORE_LOGIN = 5
 
-# Passed through for any logged-in login. Lower-case action names.
-POLLS = frozenset({"ping", "events", "rptstatus", "rptlocalnodes"})
-PASS_ANY = POLLS | {"logoff"}
+# Read-only actions: status polls and session housekeeping change nothing on
+# the node, so a read login may send them. Matched lower-cased, as Asterisk does.
+PASS_ANY = frozenset({"ping", "logoff", "events", "rptstatus", "rptlocalnodes"})
 
 LOGIN_NAME = re.compile(r"[A-Za-z0-9_.@-]+")
 GENERAL_KEYS = {"listen", "port", "upstream_host", "upstream_port", "upstream_username", "upstream_secret"}
@@ -48,10 +49,12 @@ LOGIN_KEYS = {"secret", "permit", "mode"}
 log = logging.getLogger("allstar-ami-gate")
 
 
-def q(value: str) -> str:
+def quote_for_log(value: str) -> str:
     """Quote a value for a log line so client text can't forge other fields."""
     return json.dumps(value)
 
+
+Mode = Literal["read", "write"]
 IpNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 IpAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
@@ -67,7 +70,7 @@ class Login:
     name: str
     secret: str
     permit: tuple[IpNetwork, ...]
-    mode: str
+    mode: Mode
 
     def permits(self, source: IpAddress) -> bool:
         """True if `source` is inside one of this login's permitted networks."""
@@ -113,7 +116,11 @@ def _safe_parse_error(exc: configparser.Error) -> str:
 
 def load_config(path: str) -> Config:
     """Read and validate the config file, raising ConfigError on any problem."""
-    parser = configparser.ConfigParser(interpolation=None, strict=True, empty_lines_in_values=False)
+    # Asterisk's own .conf files take "; comment" after a value, so sysops will
+    # too; configparser only treats it as a comment when whitespace precedes it.
+    parser = configparser.ConfigParser(
+        interpolation=None, strict=True, empty_lines_in_values=False, inline_comment_prefixes=(";",)
+    )
     try:
         with open(path, encoding="utf-8") as handle:
             parser.read_file(handle, source=path)
@@ -176,17 +183,23 @@ def _load_login(section: str, name: str, values: configparser.SectionProxy) -> L
     mode = values.get("mode", "read").strip().lower()
     if mode not in ("read", "write"):
         raise ConfigError(f"[{section}] mode must be read or write")
-    return Login(name=name, secret=secret, permit=tuple(networks), mode=mode)
+    return Login(name=name, secret=secret, permit=tuple(networks), mode=cast(Mode, mode))
 
 
 class Refused(Exception):
-    """A client message the gate will not forward. The text goes in `Message:`."""
+    """A client message the gate will not forward. The text goes in `Message:`.
 
-    def __init__(self, message: str, action_id: str | None = None, close: bool = False) -> None:
+    `lines` are the message's lines read so far, kept so the reply can echo
+    the ActionID and the log can tell a malformed Login from other messages.
+    """
+
+    def __init__(self, message: str, lines: list[bytes], close: bool = False) -> None:
         super().__init__(message)
         self.message = message
-        self.action_id = action_id
         self.close = close
+        self.action_id = peek_header(lines, "actionid")
+        self.action = (peek_header(lines, "action") or "").lower()
+        self.username = peek_header(lines, "username")
 
 
 @dataclass
@@ -205,6 +218,7 @@ class Message:
 
     @property
     def action(self) -> str:
+        """The Action header, lower-cased, or "" when there is none."""
         return (self.get("action") or "").lower()
 
     def encode(self) -> bytes:
@@ -212,10 +226,15 @@ class Message:
         return "".join(f"{k}: {v}\r\n" for k, v in self.headers).encode() + b"\r\n"
 
 
-def reply(response: str, action_id: str | None, message: str) -> bytes:
-    """A gate-made AMI reply, with ActionID echoed when the client sent one."""
+async def send_reply(writer: asyncio.StreamWriter, response: str, action_id: str | None, message: str) -> None:
+    """Send a gate-made AMI reply, echoing ActionID when the client sent one.
+
+    Draining every time pauses a client that has stopped reading, instead of
+    letting replies pile up in memory.
+    """
     echo = f"ActionID: {action_id}\r\n" if action_id is not None else ""
-    return f"Response: {response}\r\n{echo}Message: {message}\r\n\r\n".encode()
+    writer.write(f"Response: {response}\r\n{echo}Message: {message}\r\n\r\n".encode())
+    await writer.drain()
 
 
 def _clean_line(raw: bytes) -> str | None:
@@ -229,6 +248,18 @@ def _clean_line(raw: bytes) -> str | None:
     return text
 
 
+def peek_header(lines: list[bytes], name: str) -> str | None:
+    """Best-effort first value of a header in raw lines, skipping unclean lines.
+
+    Only used to answer and log a refusal; it never decides what is forwarded.
+    """
+    for raw in lines:
+        text = _clean_line(raw)
+        if text is not None and text.partition(":")[0].strip().lower() == name:
+            return text.partition(":")[2].strip()
+    return None
+
+
 def parse_message(lines: list[bytes]) -> Message:
     """Parse and check one client message's lines (terminators already removed).
 
@@ -236,28 +267,21 @@ def parse_message(lines: list[bytes]) -> Message:
     from the gate: control bytes (a stray CR included), lines with no colon,
     and a second Action or Command header.
     """
-    action_id = None
-    for raw in lines:
-        text = _clean_line(raw)
-        if text is not None and text.partition(":")[0].strip().lower() == "actionid":
-            action_id = text.partition(":")[2].strip()
-            break
-
     if len(lines) > MAX_HEADERS:
-        raise Refused("Too many headers", action_id)
+        raise Refused("Too many headers", lines)
     headers: list[tuple[str, str]] = []
     seen: set[str] = set()
     for raw in lines:
         text = _clean_line(raw)
         if text is None:
-            raise Refused("Header contains a control character or invalid UTF-8", action_id)
+            raise Refused("Header contains a control character or invalid UTF-8", lines)
         name, colon, value = text.partition(":")
         name = name.strip()
         if not colon or not name:
-            raise Refused("Malformed header line", action_id)
+            raise Refused("Malformed header line", lines)
         folded = name.lower()
         if folded in ("action", "command") and folded in seen:
-            raise Refused(f"Duplicate {name} header", action_id)
+            raise Refused(f"Duplicate {name} header", lines)
         seen.add(folded)
         headers.append((name, value.strip()))
     return Message(headers)
@@ -277,19 +301,19 @@ async def read_message(reader: asyncio.StreamReader) -> list[bytes] | None:
         except asyncio.IncompleteReadError:
             return None
         except asyncio.LimitOverrunError:
-            raise Refused("Message too large", close=True) from None
+            raise Refused("Message too large", lines, close=True) from None
         total += len(raw)
         if len(raw) > MAX_LINE:
-            raise Refused("Header line too long", close=True)
+            raise Refused("Header line too long", lines, close=True)
         if total > MAX_MESSAGE:
-            raise Refused("Message too large", close=True)
+            raise Refused("Message too large", lines, close=True)
         line = raw[:-1]
         if line.endswith(b"\r"):
             line = line[:-1]
         if not line:
             if lines:
                 return lines
-            continue  # blank lines between messages
+            continue  # Asterisk ignores stray blank lines between messages; so do we
         lines.append(line)
 
 
@@ -356,6 +380,7 @@ class Upstream:
             return None
 
     def close(self) -> None:
+        """Drop the session to Asterisk."""
         self.writer.close()
 
 
@@ -397,10 +422,16 @@ class Gate:
                         return
                     message = parse_message(lines)
                 except Refused as refusal:
-                    who = q(login.name) if login else "-"
-                    log.warning(f"refused: login={who} source={source} reason={q(refusal.message)}")
-                    writer.write(reply("Error", refusal.action_id, refusal.message))
-                    await writer.drain()
+                    if upstream is None and refusal.action == "login":
+                        # A malformed Login is a failed login: log it as one and close.
+                        log.warning(
+                            f"login refused: login={quote_for_log(refusal.username or '')} source={source}"
+                            f" reason={quote_for_log('malformed: ' + refusal.message)}"
+                        )
+                        await send_reply(writer, "Error", refusal.action_id, refusal.message)
+                        return
+                    self.log_refused(None, login, source, refusal.message)
+                    await send_reply(writer, "Error", refusal.action_id, refusal.message)
                     if refusal.close:
                         return
                     continue
@@ -408,47 +439,43 @@ class Gate:
                 action_id = message.get("actionid")
                 action = message.action
 
-                if login is None or upstream is None:
+                if upstream is None:
                     if action == "login":
                         login = self.authenticate(message, source)
                         if login is None:
-                            writer.write(reply("Error", action_id, "Authentication failed"))
-                            await writer.drain()
+                            await send_reply(writer, "Error", action_id, "Authentication failed")
                             return
                         try:
                             upstream = await Upstream.open(self.config, message.get("events"))
                         except UpstreamError as exc:
-                            log.error(f"login failed: login={q(login.name)} source={source} reason={q(str(exc))}")
-                            writer.write(reply("Error", action_id, "Asterisk is not available"))
-                            await writer.drain()
+                            log.error(
+                                f"login failed: login={quote_for_log(login.name)} source={source}"
+                                f" reason={quote_for_log(str(exc))}"
+                            )
+                            await send_reply(writer, "Error", action_id, "Asterisk is not available")
                             return
-                        log.info(f"login accepted: login={q(login.name)} source={source} mode={login.mode}")
-                        writer.write(reply("Success", action_id, "Authentication accepted"))
+                        log.info(f"login accepted: login={quote_for_log(login.name)} source={source} mode={login.mode}")
+                        await send_reply(writer, "Success", action_id, "Authentication accepted")
                         relay = asyncio.create_task(self.relay(upstream, writer))
                     elif action == "logoff":
-                        writer.write(reply("Goodbye", action_id, "Thanks for all the fish."))
-                        await writer.drain()
+                        await send_reply(writer, "Goodbye", action_id, "Thanks for all the fish.")
                         return
                     else:
                         if action not in PASS_ANY:
-                            self.log_refused(message, "-", source, "not logged in")
-                        writer.write(reply("Error", action_id, "Authentication Required"))
-                    await writer.drain()
+                            self.log_refused(message, None, source, "not logged in")
+                        await send_reply(writer, "Error", action_id, "Authentication Required")
                     continue
 
-                # Drain after every write, both ways, so a client that stops
-                # reading (or floods) is paused instead of growing buffers.
                 if action == "login":
-                    writer.write(reply("Error", action_id, "Already logged in"))
-                    await writer.drain()
+                    await send_reply(writer, "Error", action_id, "Already logged in")
                 elif action in PASS_ANY:
                     upstream.writer.write(message.encode())
+                    # Drain so a client flooding polls is paused, not buffered.
                     await upstream.writer.drain()
                 else:
                     reason = self.refusal_reason(message)
-                    self.log_refused(message, q(login.name), source, reason)
-                    writer.write(reply("Error", action_id, reason))
-                    await writer.drain()
+                    self.log_refused(message, login, source, reason)
+                    await send_reply(writer, "Error", action_id, reason)
         except (ConnectionError, OSError):
             pass
         finally:
@@ -475,7 +502,7 @@ class Gate:
             reason = "wrong secret"
         else:
             return login
-        log.warning(f"login refused: login={q(name)} source={source} reason={reason}")
+        log.warning(f"login refused: login={quote_for_log(name)} source={source} reason={reason}")
         return None
 
     @staticmethod
@@ -488,10 +515,16 @@ class Gate:
         return f"Action {message.get('action')} not permitted by the gate"
 
     @staticmethod
-    def log_refused(message: Message, login: str, source: IpAddress, reason: str) -> None:
-        command = message.get("command")
-        what = f"action={q(message.get('action') or '')}" + (f" command={q(command)}" if command is not None else "")
-        log.warning(f"refused: login={login} source={source} {what} reason={q(reason)}")
+    def log_refused(message: Message | None, login: Login | None, source: IpAddress, reason: str) -> None:
+        """Log one refused message; `message` is None when it couldn't be parsed."""
+        who = quote_for_log(login.name) if login else "-"
+        what = ""
+        if message is not None:
+            what = f" action={quote_for_log(message.get('action') or '')}"
+            command = message.get("command")
+            if command is not None:
+                what += f" command={quote_for_log(command)}"
+        log.warning(f"refused: login={who} source={source}{what} reason={quote_for_log(reason)}")
 
     @staticmethod
     async def relay(upstream: Upstream, writer: asyncio.StreamWriter) -> None:
@@ -509,6 +542,7 @@ class Gate:
             writer.close()
 
     def close_all(self) -> None:
+        """Close every client connection, for shutdown."""
         for writer in list(self.writers):
             writer.close()
 

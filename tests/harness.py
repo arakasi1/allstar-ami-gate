@@ -25,7 +25,7 @@ VIEWER_SECRET = "viewer-S3cret"
 WRITER_SECRET = "writer-S3cret"
 
 
-def parse_message(raw: str) -> list[tuple[str, str]]:
+def split_headers(raw: str) -> list[tuple[str, str]]:
     """Split one AMI message into (name, value) pairs, names lower-cased."""
     pairs = []
     for line in raw.replace("\r\n", "\n").split("\n"):
@@ -38,7 +38,7 @@ def parse_message(raw: str) -> list[tuple[str, str]]:
 
 def header(raw: str, name: str) -> str | None:
     """The first value of a header in one AMI message, or None."""
-    for key, value in parse_message(raw):
+    for key, value in split_headers(raw):
         if key == name.lower():
             return value
     return None
@@ -56,12 +56,11 @@ class FakeConnection:
     writer: asyncio.StreamWriter
     received: bytearray = field(default_factory=bytearray)
     closed: asyncio.Event = field(default_factory=asyncio.Event)
-    message_seen: asyncio.Event = field(default_factory=asyncio.Event)
 
     def messages(self) -> list[str]:
         """Every complete message received so far, as text."""
         text = self.received.decode("utf-8", "replace")
-        return [m for m in text.split("\r\n\r\n")[:-1]]
+        return text.split("\r\n\r\n")[:-1]
 
     def actions(self) -> list[str]:
         """The Action header of every message received so far."""
@@ -87,10 +86,12 @@ class FakeAmi:
         self.port = 0
 
     async def start(self) -> None:
+        """Listen on a free loopback port."""
         self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def stop(self) -> None:
+        """Close every session and stop listening."""
         for conn in self.connections:
             conn.writer.close()
         if self.server:
@@ -144,7 +145,6 @@ class FakeAmi:
                     raw, buffer = buffer.split(b"\r\n\r\n", 1)
                     text = raw.decode("utf-8", "replace")
                     writer.write(self.reply(text))
-                    conn.message_seen.set()
                     action = (header(text, "action") or "").lower()
                     if action == "logoff" or (action == "login" and b"Error" in self.reply(text)):
                         await writer.drain()
@@ -168,6 +168,7 @@ class AmiClient:
 
     @classmethod
     async def connect(cls, port: int, source: str | None = None) -> "AmiClient":
+        """Connect to the gate, from `source` if given, and read its greeting."""
         local = (source, 0) if source else None
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection("127.0.0.1", port, local_addr=local), TIMEOUT
@@ -176,9 +177,11 @@ class AmiClient:
         return cls(reader, writer, banner)
 
     def send_raw(self, data: bytes) -> None:
+        """Send bytes exactly as given, for malformed-message tests."""
         self.writer.write(data)
 
     def send(self, *pairs: tuple[str, str]) -> None:
+        """Send one well-formed message."""
         self.send_raw(build(*pairs))
 
     async def read(self) -> str:
@@ -187,10 +190,12 @@ class AmiClient:
         return data.decode()
 
     async def request(self, *pairs: tuple[str, str]) -> str:
+        """Send one message and return the next message received."""
         self.send(*pairs)
         return await self.read()
 
     async def login(self, user: str = "viewer", secret: str = VIEWER_SECRET) -> str:
+        """Log in with ActionID login-1 and return the reply."""
         return await self.request(("Action", "Login"), ("Username", user), ("Secret", secret), ("ActionID", "login-1"))
 
     async def closed(self) -> bool:
@@ -206,6 +211,7 @@ class AmiClient:
         return data == b""
 
     async def close(self) -> None:
+        """Close the connection from the client side."""
         self.writer.close()
         try:
             await self.writer.wait_closed()
@@ -236,7 +242,15 @@ def default_config(upstream_port: int) -> str:
         """)
 
 
-class Gate:
+async def spawn_gate(config_path: Path) -> asyncio.subprocess.Process:
+    """Start the gate on a config file, with stdout and stderr merged."""
+    return await asyncio.create_subprocess_exec(
+        sys.executable, "-I", str(GATE), "--config", str(config_path),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )
+
+
+class GateProcess:
     """A real gate process started from a config file."""
 
     def __init__(self, config_text: str) -> None:
@@ -250,10 +264,7 @@ class Gate:
 
     async def start(self) -> None:
         """Start the gate and wait for its listening line."""
-        self.process = await asyncio.create_subprocess_exec(
-            sys.executable, "-I", str(GATE), "--config", str(self.config_path),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-        )
+        self.process = await spawn_gate(self.config_path)
         assert self.process.stdout is not None
         while True:
             line = await asyncio.wait_for(self.process.stdout.readline(), TIMEOUT)
@@ -288,10 +299,7 @@ async def run_gate_to_exit(config_text: str) -> tuple[int, str]:
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "gate.conf"
         path.write_text(config_text)
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-I", str(GATE), "--config", str(path),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-        )
+        proc = await spawn_gate(path)
         out, _ = await asyncio.wait_for(proc.communicate(), TIMEOUT)
         return proc.returncode or 0, out.decode("utf-8", "replace")
 
@@ -309,12 +317,14 @@ def second_loopback_works() -> bool:
 class GateTestCase(unittest.IsolatedAsyncioTestCase):
     """Starts a fake AMI and a gate in front of it for each test."""
 
-    config_text: str | None = None
+    def make_config(self, upstream_port: int) -> str:
+        """The gate's config for this test case; override to vary it."""
+        return default_config(upstream_port)
 
     async def asyncSetUp(self) -> None:
         self.fake = FakeAmi()
         await self.fake.start()
-        self.gate = Gate(self.config_text or default_config(self.fake.port))
+        self.gate = GateProcess(self.make_config(self.fake.port))
         await self.gate.start()
         self.clients: list[AmiClient] = []
         self._output: str | None = None
@@ -332,6 +342,7 @@ class GateTestCase(unittest.IsolatedAsyncioTestCase):
         return self._output
 
     async def client(self, source: str | None = None) -> AmiClient:
+        """A client connected to the gate, closed at teardown."""
         client = await AmiClient.connect(self.gate.port, source)
         self.clients.append(client)
         return client
@@ -343,6 +354,20 @@ class GateTestCase(unittest.IsolatedAsyncioTestCase):
         reply = await client.login(user, secret)
         self.assertEqual(header(reply, "response"), "Success", reply)
         return client, await self.fake.wait_connection(index)
+
+    async def assert_refused(
+        self, raw: bytes, action_id: str | None, user: str = "viewer", secret: str = VIEWER_SECRET
+    ) -> str:
+        """Send `raw` from a logged-in client; check it is refused and nothing reaches Asterisk."""
+        client, upstream = await self.logged_in(user, secret)
+        client.send_raw(raw)
+        reply = await client.read()
+        self.assertEqual(header(reply, "response"), "Error", reply)
+        self.assertTrue(header(reply, "message"), reply)
+        self.assertEqual(header(reply, "actionid"), action_id, reply)
+        await self.sync(client, upstream)
+        self.assertEqual(upstream.actions(), ["Login", "Ping"])
+        return reply
 
     async def sync(self, client: AmiClient, upstream: FakeConnection) -> None:
         """Round-trip a Ping so everything sent before it has reached the fake or been refused."""
