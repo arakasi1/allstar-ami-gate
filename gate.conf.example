@@ -35,8 +35,8 @@ upstream_username = allstar-ami-gate
 upstream_secret = CHANGE-ME-upstream-secret
 
 ; The AllStar node or nodes this gate serves, separated by commas or spaces.
-; Every command must name one of them as the node that acts. Set this before
-; turning on any action.
+; Every link, disconnect or DTMF command must name one of them as the node
+; that acts. Set this before turning on any action but uptime.
 local_nodes = 1999
 
 ; A named group of nodes, usually your club's or your own other nodes. An

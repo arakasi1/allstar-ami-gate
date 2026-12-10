@@ -69,7 +69,7 @@ From a copy of this repository on the node:
 sudo install -m 755 allstar_ami_gate.py /usr/local/bin/allstar-ami-gate
 
 # An unprivileged user to run it
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin allstar-ami-gate
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin allstar-ami-gate
 
 # The config: readable by that user, no one else
 sudo install -d -m 750 -o root -g allstar-ami-gate /etc/allstar-ami-gate
