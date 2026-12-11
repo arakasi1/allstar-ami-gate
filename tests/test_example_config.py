@@ -84,6 +84,8 @@ class ExampleConfigFileTests(unittest.IsolatedAsyncioTestCase):
         for section in SWITCH_SECTIONS:
             self.assertEqual(set(parser[section]), {"enabled"}, section)
         self.assertEqual(set(parser["general"]), GENERAL_KEYS)
+        self.assertEqual(set(parser["node_stats"]), {"enabled", "interval", "temp_unit"})
+        self.assertEqual(parser["node_stats"]["enabled"], "no")
         logins = [s for s in parser.sections() if s.startswith("login:")]
         self.assertIn(f"login:{WRITE_LOGIN}", logins)
         for section in logins:
@@ -134,6 +136,12 @@ class ExampleConfigTests(GateTestCase):
                 self.assertEqual(header(reply, "actionid"), "c1", reply)
         await self.sync(client, upstream)
         self.assertEqual(upstream.actions(), ["Login", "Ping"])
+
+    async def test_node_stats_are_off(self) -> None:
+        client, upstream = await self.logged_in(WRITE_LOGIN, self.write_secret())
+        await self.sync(client, upstream)
+        self.assertEqual(len(self.fake.connections), 1)
+        self.assertNotIn("node stats", await self.stop_gate())
 
     async def test_status_polls_pass(self) -> None:
         client, upstream = await self.logged_in(WRITE_LOGIN, self.write_secret())

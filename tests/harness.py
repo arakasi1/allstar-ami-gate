@@ -7,6 +7,8 @@ only two things: what the client got back, and what reached the fake AMI.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import signal
 import socket
 import sys
@@ -56,6 +58,8 @@ class FakeConnection:
     writer: asyncio.StreamWriter
     received: bytearray = field(default_factory=bytearray)
     closed: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set whenever bytes arrive; a waiter clears it before waiting again.
+    arrived: asyncio.Event = field(default_factory=asyncio.Event)
 
     def messages(self) -> list[str]:
         """Every complete message received so far, as text."""
@@ -70,6 +74,21 @@ class FakeConnection:
         """Push bytes (an event, say) to the gate."""
         self.writer.write(data)
 
+    def commands(self) -> list[str]:
+        """The Command header of every Command action received so far."""
+        return [header(m, "command") or "" for m in self.messages() if header(m, "action") == "Command"]
+
+    async def wait_commands(self, count: int) -> list[str]:
+        """Wait until at least `count` Command actions have arrived; return them all."""
+        async def enough() -> list[str]:
+            while len(self.commands()) < count:
+                if self.closed.is_set():
+                    raise AssertionError(f"session closed after {self.commands()}")
+                self.arrived.clear()
+                await self.arrived.wait()
+            return self.commands()
+        return await asyncio.wait_for(enough(), TIMEOUT)
+
 
 class FakeAmi:
     """An in-process Asterisk AMI that records what it gets and answers from a script."""
@@ -82,6 +101,10 @@ class FakeAmi:
         self.connections: list[FakeConnection] = []
         self.new_connection = asyncio.Event()
         self.accept_login = True
+        # Clear to withhold the banner, as an Asterisk still starting may.
+        self.send_banner = True
+        # When set, every Command is answered with this error, as Asterisk 20 answers a failing CLI command.
+        self.command_error: str | None = None
         # Clear to hold every Login reply until it is set again.
         self.login_released = asyncio.Event()
         self.login_released.set()
@@ -129,6 +152,9 @@ class FakeAmi:
             return f"Response: Success\r\n{echo}Node: 1999\r\nNode: 1998\r\n\r\n".encode()
         if action == "logoff":
             return f"Response: Goodbye\r\n{echo}Message: Thanks for all the fish.\r\n\r\n".encode()
+        if action == "command" and self.command_error is not None:
+            output = f"Message: Command output follows\r\nOutput: {self.command_error}\r\n"
+            return f"Response: Error\r\n{echo}{output}\r\n".encode()
         if action == "command":
             # Distinct from any gate refusal, so a test can tell a forwarded command by its reply.
             return f"Response: Success\r\n{echo}Message: Command output follows\r\nOutput: fake ran it\r\n\r\n".encode()
@@ -138,7 +164,8 @@ class FakeAmi:
         conn = FakeConnection(writer)
         self.connections.append(conn)
         self.new_connection.set()
-        writer.write(self.BANNER)
+        if self.send_banner:
+            writer.write(self.BANNER)
         buffer = b""
         try:
             while True:
@@ -146,6 +173,7 @@ class FakeAmi:
                 if not chunk:
                     break
                 conn.received += chunk
+                conn.arrived.set()
                 buffer += chunk
                 while b"\r\n\r\n" in buffer:
                     raw, buffer = buffer.split(b"\r\n\r\n", 1)
@@ -163,6 +191,7 @@ class FakeAmi:
             pass
         finally:
             conn.closed.set()
+            conn.arrived.set()
             writer.close()
 
 
@@ -250,10 +279,124 @@ def default_config(upstream_port: int) -> str:
         """)
 
 
-async def spawn_gate(config_path: Path) -> asyncio.subprocess.Process:
-    """Start the gate on a config file, with stdout and stderr merged."""
+# Starts the gate with its node-stats readers pointed at a FakeSystem: the
+# /proc and /sys paths move into the fake's root, and os.statvfs, os.getloadavg
+# and os.cpu_count answer from its figures.json, reread on every call. Only the
+# gate's own process is patched; what it sends still goes through the seam.
+LAUNCHER = """\
+import json, os, sys, warnings
+# Shown, not ignored: an unclosed StreamWriter is a session the gate forgot to close.
+warnings.simplefilter("always", ResourceWarning)
+root, gate_dir = sys.argv[1], sys.argv[2]
+sys.path.insert(0, gate_dir)
+import allstar_ami_gate as gate
+
+def figures():
+    with open(os.path.join(root, "figures.json"), encoding="utf-8") as handle:
+        return json.load(handle)
+
+def statvfs(path):
+    disk = figures()["disk"]
+    if disk is None or path != "/":
+        raise OSError(2, "No such file or directory")
+    size = disk["frsize"]
+    return os.statvfs_result((size, size, disk["blocks"], disk["bfree"], disk["bavail"], 0, 0, 0, 0, 255))
+
+def getloadavg():
+    load = figures()["load"]
+    if load is None:
+        raise OSError("Load average was unobtainable")
+    return tuple(load)
+
+os.statvfs = statvfs
+os.getloadavg = getloadavg
+os.cpu_count = lambda: figures()["cores"]
+gate.PROC_UPTIME = os.path.join(root, "proc", "uptime")
+gate.HWMON_DIR = os.path.join(root, "sys", "class", "hwmon")
+gate.THERMAL_DIR = os.path.join(root, "sys", "class", "thermal")
+# The real floor would hold each test for half a minute.
+gate.NODE_STATS_MIN_INTERVAL = 0.0
+sys.exit(gate.main(sys.argv[3:]))
+"""
+
+
+class FakeSystem:
+    """The machine a gate under test reads its node stats from.
+
+    The defaults give the figures of the issue's example: up 8 hours 16
+    minutes, load 0.11 0.13 0.12, 4 cores, 7.9G of / used (15%) with 48G
+    available, and no temperature sensor until a test adds one.
+    """
+
+    def __init__(self) -> None:
+        self._dir = tempfile.TemporaryDirectory()
+        self.root = Path(self._dir.name)
+        (self.root / "proc").mkdir()
+        (self.root / "sys" / "class" / "hwmon").mkdir(parents=True)
+        (self.root / "sys" / "class" / "thermal").mkdir(parents=True)
+        self.figures: dict = {}
+        self.set_uptime("29760.42 51234.10\n")
+        # 4 KiB blocks: 7.85 GiB used, 47.5 GiB available to users, plus reserved blocks.
+        self.set_figures(
+            load=[0.11, 0.13, 0.12],
+            cores=4,
+            disk={"frsize": 4096, "blocks": 15209682, "bfree": 13151840, "bavail": 12451840},
+        )
+
+    def set_figures(self, **figures: object) -> None:
+        """Change load ([1, 5, 15] or None), cores (int or None) or disk (statvfs fields or None)."""
+        self.figures.update(figures)
+        self._replace(self.root / "figures.json", json.dumps(self.figures))
+
+    def set_uptime(self, text: str | None) -> None:
+        """Write /proc/uptime as given, or remove it."""
+        path = self.root / "proc" / "uptime"
+        if text is None:
+            path.unlink(missing_ok=True)
+        else:
+            self._replace(path, text)
+
+    @staticmethod
+    def _replace(path: Path, text: str) -> None:
+        """Write a file whole, so a gate reading it mid-write never sees it empty."""
+        part = path.with_name(path.name + ".part")
+        part.write_text(text)
+        os.replace(part, path)
+
+    def add_hwmon(self, name: str, *sensors: tuple[str, str | None]) -> None:
+        """Add an hwmon device; each sensor is (temp*_input contents, label or None)."""
+        hwmon = self.root / "sys" / "class" / "hwmon"
+        device = hwmon / f"hwmon{len(list(hwmon.iterdir()))}"
+        device.mkdir()
+        (device / "name").write_text(f"{name}\n")
+        for number, (value, label) in enumerate(sensors, start=1):
+            (device / f"temp{number}_input").write_text(f"{value}\n")
+            if label is not None:
+                (device / f"temp{number}_label").write_text(f"{label}\n")
+
+    def add_thermal_zone(self, value: str) -> None:
+        """Add a thermal zone whose temp file holds `value` (millidegrees)."""
+        thermal = self.root / "sys" / "class" / "thermal"
+        zone = thermal / f"thermal_zone{len(list(thermal.iterdir()))}"
+        zone.mkdir()
+        (zone / "temp").write_text(f"{value}\n")
+
+    def cleanup(self) -> None:
+        """Remove the fake tree."""
+        self._dir.cleanup()
+
+
+async def spawn_gate(config_path: Path, system: FakeSystem | None = None) -> asyncio.subprocess.Process:
+    """Start the gate on a config file, with stdout and stderr merged.
+
+    With `system`, the gate reads its node stats from that fake machine.
+    """
+    if system is None:
+        program = [str(GATE)]
+    else:
+        program = ["-c", LAUNCHER, str(system.root), str(GATE.parent)]
     return await asyncio.create_subprocess_exec(
-        sys.executable, "-I", str(GATE), "--config", str(config_path),
+        sys.executable, "-I", *program, "--config", str(config_path),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
     )
 
@@ -261,7 +404,8 @@ async def spawn_gate(config_path: Path) -> asyncio.subprocess.Process:
 class GateProcess:
     """A real gate process started from a config file."""
 
-    def __init__(self, config_text: str) -> None:
+    def __init__(self, config_text: str, system: FakeSystem | None = None) -> None:
+        self.system = system
         self._dir = tempfile.TemporaryDirectory()
         self.config_path = Path(self._dir.name) / "gate.conf"
         self.config_path.write_text(config_text)
@@ -273,7 +417,7 @@ class GateProcess:
 
     async def start(self) -> None:
         """Start the gate and wait for its listening line."""
-        self.process = await spawn_gate(self.config_path)
+        self.process = await spawn_gate(self.config_path, self.system)
         assert self.process.stdout is not None
         while True:
             line = await asyncio.wait_for(self.process.stdout.readline(), TIMEOUT)
@@ -293,6 +437,21 @@ class GateProcess:
             self._lines.append(line.decode("utf-8", "replace"))
             self._new_line.set()
         self._new_line.set()  # EOF: wake a waiting reload so it can fail at once
+
+    def output(self) -> str:
+        """Everything the gate has printed so far."""
+        return "".join(self._lines)
+
+    async def wait_output(self, text: str, count: int = 1) -> str:
+        """Wait until `text` has appeared in at least `count` lines; return the output so far."""
+        async def seen() -> str:
+            while sum(text in line for line in self._lines) < count:
+                if self._reader is not None and self._reader.done():
+                    raise AssertionError(f"gate exited before {text!r}: {self.output()}")
+                self._new_line.clear()
+                await self._new_line.wait()
+            return self.output()
+        return await asyncio.wait_for(seen(), TIMEOUT)
 
     async def reload(self, config_text: str) -> str:
         """Rewrite the config, send SIGHUP as systemd's reload does, and return the reload's log line.
@@ -360,10 +519,17 @@ class GateTestCase(unittest.IsolatedAsyncioTestCase):
         """The gate's config for this test case; override to vary it."""
         return default_config(upstream_port)
 
+    def make_system(self) -> FakeSystem | None:
+        """A fake machine for the gate's node stats, or None for the real one."""
+        return None
+
     async def asyncSetUp(self) -> None:
         self.fake = FakeAmi()
         await self.fake.start()
-        self.gate = GateProcess(self.make_config(self.fake.port))
+        self.system = self.make_system()
+        if self.system is not None:
+            self.addCleanup(self.system.cleanup)
+        self.gate = GateProcess(self.make_config(self.fake.port), self.system)
         await self.gate.start()
         self.clients: list[AmiClient] = []
         self._output: str | None = None

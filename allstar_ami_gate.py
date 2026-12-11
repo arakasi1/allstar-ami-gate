@@ -7,6 +7,9 @@ opens its own session to Asterisk's AMI with the gate's upstream login, which
 never leaves this process. Client messages are parsed, checked and re-emitted;
 client bytes are never relayed upstream. Asterisk's replies and events are
 relayed back unchanged, one whole message at a time.
+
+Optionally ([node_stats]) the gate also sets the machine's figures on its
+local nodes as rpt variables, over a session of its own.
 """
 
 from __future__ import annotations
@@ -15,10 +18,12 @@ import argparse
 import asyncio
 import configparser
 import errno
+import glob
 import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -98,6 +103,34 @@ DISCONNECT_ALL_COMMAND = re.compile(r"rpt cmd ([0-9]+) ilink 6")
 # so the section has no targets to check: turning it on trusts the write logins.
 DTMF_COMMAND = re.compile(r"rpt fun ([0-9]+) ([0-9*#A-D]{1,32})")
 
+# [node_stats]: not a filter rule but a job of the gate's own. Every interval
+# it sets the machine's figures on each local node as rpt variables, in the
+# format of supermon-ng's node status updater, so dashboards that read them
+# from RptStatus need no updater script and no second command-capable login.
+NODE_STATS_SECTION = "node_stats"
+NODE_STATS_KEYS = {"enabled", "interval", "temp_unit"}
+NODE_STATS_DEFAULT_INTERVAL = 300.0
+# The figures change slowly and each round is one Command per node; more often
+# than this only adds load on Asterisk.
+NODE_STATS_MIN_INTERVAL = 30.0
+# After a failure the session is retried after this, doubling up to the interval.
+NODE_STATS_FIRST_RETRY = 1.0
+# Where the figures come from. Module-level so the tests can point them at a fake tree.
+PROC_UPTIME = "/proc/uptime"
+HWMON_DIR = "/sys/class/hwmon"
+THERMAL_DIR = "/sys/class/thermal"
+CPU_HWMON_NAMES = frozenset({
+    "coretemp", "k10temp", "zenpower", "cpu_thermal", "soc_thermal", "cpu-thermal", "scpi_sensors",
+})
+# Never read: the wrong sensor, and reading a drive's can wake it from standby.
+SKIP_HWMON_NAMES = frozenset({"amdgpu", "nouveau", "nvidia", "radeon", "i915", "drivetemp", "nvme"})
+CPU_LABEL_HINTS = ("cpu", "core", "package", "tctl", "tdie", "soc", "pck")
+# The updater's colour bands for cpu_temp: (highest temperature, colour), by unit.
+TEMP_BANDS = {"C": ((50, "lightgreen"), (60, "yellow")), "F": ((140, "lightgreen"), (158, "yellow"))}
+TEMP_HOT = "#fa4c2d"
+
+RESPONSE_SUCCESS = re.compile(rb"(?im)^response:\s*success\s*$")
+
 log = logging.getLogger("allstar-ami-gate")
 
 
@@ -146,6 +179,16 @@ class Config:
     # Exactly the enabled link sections appear here, each with its expanded
     # targets, so a link section in `enabled` always has an entry.
     link_targets: dict[str, frozenset[str]] = field(default_factory=dict)
+    # None when [node_stats] is off.
+    node_stats: NodeStats | None = None
+
+
+@dataclass(frozen=True)
+class NodeStats:
+    """[node_stats] when it is on: how often to publish, and the temperature unit."""
+
+    interval: float
+    temp_unit: Literal["C", "F"]
 
 
 def _port(section: str, key: str, value: str) -> int:
@@ -240,9 +283,13 @@ def load_config(path: str) -> Config:
     logins: dict[str, Login] = {}
     link_targets: dict[str, frozenset[str]] = {}
     enabled: set[str] = set()
+    node_stats: NodeStats | None = None
     for section in parser.sections():
         values = parser[section]
         if section == "general":
+            continue
+        if section == NODE_STATS_SECTION:
+            node_stats = _load_node_stats(values, local_nodes)
             continue
         if section in LINK_SECTIONS:
             _check_keys(section, values, {"enabled", "targets"})
@@ -273,6 +320,7 @@ def load_config(path: str) -> Config:
         local_nodes=local_nodes,
         enabled=frozenset(enabled),
         link_targets=link_targets,
+        node_stats=node_stats,
         listen=general["listen"].strip(),
         port=_port("general", "port", general.get("port", "5038")),
         upstream_host=general.get("upstream_host", "127.0.0.1").strip(),
@@ -329,6 +377,27 @@ def _targets(section: str, value: str, groups: dict[str, frozenset[str]]) -> fro
         else:
             raise ConfigError(f"[{section}] targets: {item!r} is not 'club', 'outside' or a node number")
     return frozenset(targets)
+
+
+def _load_node_stats(values: configparser.SectionProxy, local_nodes: frozenset[str]) -> NodeStats | None:
+    """[node_stats], checked even when off so a mistake shows before it is turned on."""
+    section = NODE_STATS_SECTION
+    _check_keys(section, values, NODE_STATS_KEYS)
+    try:
+        interval = float(values.get("interval", str(NODE_STATS_DEFAULT_INTERVAL)))
+    except ValueError:
+        interval = math.nan
+    if not math.isfinite(interval) or interval < NODE_STATS_MIN_INTERVAL:
+        raise ConfigError(f"[{section}] interval must be a number of seconds, at least {NODE_STATS_MIN_INTERVAL:g}")
+    # Fahrenheit by default, as supermon-ng's updater, so swapping it for this changes no card.
+    unit = values.get("temp_unit", "F").strip().upper()
+    if unit not in ("C", "F"):
+        raise ConfigError(f"[{section}] temp_unit must be C or F")
+    if not _enabled(section, values):
+        return None
+    if not local_nodes:
+        raise ConfigError(f"[{section}] is enabled but [general] local_nodes is missing")
+    return NodeStats(interval=interval, temp_unit=cast(Literal["C", "F"], unit))
 
 
 def _load_login(section: str, name: str, values: configparser.SectionProxy) -> Login:
@@ -610,12 +679,13 @@ class Upstream:
                 headers.append(("Events", events))
             writer.write(Message(headers).encode())
             answer = await asyncio.wait_for(upstream.read(), UPSTREAM_TIMEOUT)
-            if answer is None or not re.search(rb"(?im)^response:\s*success\s*$", answer):
+            if answer is None or not RESPONSE_SUCCESS.search(answer):
                 raise UpstreamError("Asterisk refused the gate's upstream login")
         except (OSError, asyncio.TimeoutError, asyncio.LimitOverrunError) as exc:
             upstream.close()
             raise UpstreamError("Asterisk did not complete the login") from exc
-        except UpstreamError:
+        except (UpstreamError, asyncio.CancelledError):
+            # Cancelled by a reload or shutdown mid-login: close the half-open session too.
             upstream.close()
             raise
         return upstream
@@ -630,6 +700,283 @@ class Upstream:
     def close(self) -> None:
         """Drop the session to Asterisk."""
         self.writer.close()
+
+
+MILLIDEGREES = re.compile(r"-?[0-9]+")
+TEMP_SPAN = (
+    "<span style='background-color:{colour};'><b>"
+    "<span style='color: black; font-weight: bold;'>{text}</span></b></span>"
+)
+UPTIME_UNITS = (
+    (60 * 60 * 24 * 365 * 10, "decade"),
+    (60 * 60 * 24 * 365, "year"),
+    (60 * 60 * 24 * 7, "week"),
+    (60 * 60 * 24, "day"),
+    (60 * 60, "hour"),
+)
+DF_SUFFIXES = "KMGTPEZYRQ"
+
+
+def uptime_words(seconds: float) -> str:
+    """Seconds of uptime as `uptime -p` (procps-ng 4) words them, with the updater's capital U.
+
+    Quirks kept on purpose so readers see what they saw before: a unit is
+    taken only when strictly more than one is left, minutes are shown when
+    nonzero or under a minute is left, and only minutes say "0 minutes".
+    """
+    rest = seconds
+    parts: list[str] = []
+    for size, name in UPTIME_UNITS:
+        if rest > size:
+            count = int(rest) // size
+            rest -= count * size
+            parts.append(f"{count} {name}{'s' if count > 1 else ''}")
+    minutes = 0
+    if rest > 60:
+        minutes = int(rest) // 60
+        rest -= minutes * 60
+    if minutes or rest < 60:
+        parts.append(f"{minutes} minute{'' if minutes == 1 else 's'}")
+    return "Up " + ", ".join(parts)
+
+
+def df_size(size: int) -> str:
+    """A byte count as `df -h` shows it: powers of 1024 rounded up, one decimal below 10."""
+    if size < 1024:
+        return str(size)
+    exponent = 0
+    while size // 1024 ** (exponent + 1) >= 1 and exponent < len(DF_SUFFIXES):
+        exponent += 1
+    unit = 1024**exponent
+    tenths = -(-size * 10 // unit)
+    if tenths < 100:
+        return f"{tenths // 10}.{tenths % 10}{DF_SUFFIXES[exponent - 1]}"
+    whole = -(-size // unit)
+    if whole == 1024 and exponent < len(DF_SUFFIXES):
+        return f"1.0{DF_SUFFIXES[exponent]}"
+    return f"{whole}{DF_SUFFIXES[exponent - 1]}"
+
+
+def _read_text(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _celsius(raw: str | None) -> float | None:
+    """A sysfs millidegree reading in Celsius, or None if unreadable or not above zero."""
+    if raw is None or not MILLIDEGREES.fullmatch(raw):
+        return None
+    celsius = int(raw) / 1000
+    return celsius if celsius > 0 else None
+
+
+def read_cpu_temp_c() -> float | None:
+    """The CPU or SoC temperature in Celsius, or None when no sensor can be read.
+
+    The preference order of supermon-ng's updater: a sensor labelled as the
+    CPU or package first, then temp1 of a known CPU driver, then the first
+    unlabelled temp1, then the first readable thermal zone. GPU and drive
+    sensors are never read.
+    """
+    unlabelled: list[float] = []
+    for device in sorted(glob.glob(os.path.join(HWMON_DIR, "hwmon*"))):
+        name = (_read_text(os.path.join(device, "name")) or "").lower()
+        if name in SKIP_HWMON_NAMES:
+            continue
+        for path in sorted(glob.glob(os.path.join(device, "temp*_input"))):
+            value = _celsius(_read_text(path))
+            if value is None:
+                continue
+            label = (_read_text(path.replace("_input", "_label")) or "").lower()
+            base = os.path.basename(path)
+            if label and any(hint in label for hint in CPU_LABEL_HINTS):
+                return value
+            if name in CPU_HWMON_NAMES and base == "temp1_input":
+                return value
+            if not label and base == "temp1_input":
+                unlabelled.append(value)
+    if unlabelled:
+        return unlabelled[0]
+    for path in sorted(glob.glob(os.path.join(THERMAL_DIR, "thermal_zone*", "temp"))):
+        value = _celsius(_read_text(path))
+        if value is not None:
+            return value
+    return None
+
+
+def _uptime() -> str | None:
+    fields = (_read_text(PROC_UPTIME) or "").split()
+    try:
+        seconds = float(fields[0])
+    except (IndexError, ValueError):
+        return None
+    return uptime_words(seconds) if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def _load() -> str | None:
+    try:
+        load = os.getloadavg()
+    except OSError:
+        return None
+    return "Load Average: " + ", ".join(f"{value:.2f}" for value in load)
+
+
+def _temp(unit: Literal["C", "F"]) -> str | None:
+    celsius = read_cpu_temp_c()
+    if celsius is None:
+        return None
+    # Converted before truncating, as the updater does, so the bands match its.
+    value = int(celsius * 9 / 5 + 32) if unit == "F" else int(celsius)
+    colour = next((colour for top, colour in TEMP_BANDS[unit] if value <= top), TEMP_HOT)
+    return TEMP_SPAN.format(colour=colour, text=f"{value} {unit}")
+
+
+def _disk() -> str | None:
+    try:
+        st = os.statvfs("/")
+    except OSError:
+        return None
+    block = st.f_frsize or st.f_bsize
+    used = (st.f_blocks - st.f_bfree) * block
+    available = st.f_bavail * block
+    if used < 0 or used + available <= 0:
+        return None
+    # df rounds the percentage up, over the space users can reach.
+    percent = -(-used * 100 // (used + available))
+    return f"Disk - {df_size(used)} {percent}% used, {df_size(available)} remains"
+
+
+def node_stats_variables(unit: Literal["C", "F"]) -> list[str]:
+    """The `name=value` pairs for every figure that could be read, in the updater's order.
+
+    A figure that can't be read is left out rather than sent as zero or N/A,
+    so a dashboard keeps showing nothing instead of a wrong value.
+    """
+    figures = {"cpu_up": _uptime(), "cpu_load": _load(), "cpu_temp": _temp(unit), "DISK": _disk()}
+    pairs = [f'{name}="{value}"' for name, value in figures.items() if value is not None]
+    cores = os.cpu_count()
+    if cores:
+        # Not in the updater: the logical CPU count, so a reader can judge load per CPU. Others ignore it.
+        pairs.append(f"cpu_cores={cores}")
+    return pairs
+
+
+class StatsPublisher:
+    """Sets the node stats on every local node each interval, over the gate's own session to Asterisk.
+
+    The session is separate from every client's, so turning stats on or off
+    never touches a dashboard. It logs when it starts and when publishing
+    fails or recovers, never each round.
+    """
+
+    def __init__(self, config: Config, stats: NodeStats) -> None:
+        self.config = config
+        self.stats = stats
+        self.nodes = sorted(config.local_nodes, key=int)
+        self.problem: str | None = None
+
+    async def run(self) -> None:
+        """Publish until cancelled; on a failure, reconnect after a growing pause."""
+        log.info(f"node stats: publishing every {self.stats.interval:g} seconds to {', '.join(self.nodes)}")
+        upstream: Upstream | None = None
+        retry = NODE_STATS_FIRST_RETRY
+        try:
+            while True:
+                try:
+                    if upstream is None:
+                        upstream = await Upstream.open(self.config, "off")
+                    problem = await self.publish(upstream)
+                    self.report(problem)
+                    if problem is None:
+                        retry = NODE_STATS_FIRST_RETRY
+                        await self.idle(upstream, self.stats.interval)
+                    else:
+                        # A restarted Asterisk may answer before app_rpt is ready, so
+                        # a refused round is retried soon, as a dropped session is.
+                        await self.idle(upstream, min(retry, self.stats.interval))
+                        retry *= 2
+                except UpstreamError as exc:
+                    if upstream is not None:
+                        upstream.close()
+                        upstream = None
+                    self.report(f"{exc}; retrying")
+                    await asyncio.sleep(min(retry, self.stats.interval))
+                    retry *= 2
+        finally:
+            if upstream is not None:
+                upstream.close()
+
+    async def idle(self, upstream: Upstream, seconds: float) -> None:
+        """Wait `seconds`, but raise UpstreamError as soon as Asterisk drops the session.
+
+        rpt variables vanish when Asterisk restarts, so the figures go back as
+        soon as it is up again rather than at the next round.
+        """
+        loop = asyncio.get_running_loop()
+        end = loop.time() + seconds
+        while (left := end - loop.time()) > 0:
+            try:
+                raw = await asyncio.wait_for(upstream.read(), left)
+            except asyncio.TimeoutError:
+                # Caught first: since 3.11 TimeoutError is an OSError, and it means the wait is over.
+                return
+            except (OSError, asyncio.LimitOverrunError) as exc:
+                raise UpstreamError("lost the session to Asterisk") from exc
+            if raw is None:
+                raise UpstreamError("Asterisk closed the session")
+
+    def report(self, problem: str | None) -> None:
+        """Log a new problem once, and the recovery when it clears."""
+        if problem == self.problem:
+            return
+        if problem is not None:
+            log.warning(f"node stats: cannot publish: {problem}")
+        else:
+            log.info("node stats: publishing again")
+        self.problem = problem
+
+    async def publish(self, upstream: Upstream) -> str | None:
+        """One round: read the figures and set them on each local node.
+
+        Returns what went wrong without breaking the session (no figures, or
+        Asterisk refusing a command), or None. Raises UpstreamError when the
+        session itself fails.
+        """
+        pairs = await asyncio.to_thread(node_stats_variables, self.stats.temp_unit)
+        if not pairs:
+            return "none of the figures could be read"
+        problem = None
+        for node in self.nodes:
+            action_id = f"node-stats-{node}"
+            command = f"rpt set variable {node} {' '.join(pairs)}"
+            message = Message([("Action", "Command"), ("Command", command), ("ActionID", action_id)])
+            try:
+                upstream.writer.write(message.encode())
+                await upstream.writer.drain()
+                reply = await asyncio.wait_for(self.reply(upstream, action_id), UPSTREAM_TIMEOUT)
+            except (OSError, asyncio.TimeoutError, asyncio.LimitOverrunError) as exc:
+                raise UpstreamError("Asterisk did not answer") from exc
+            if not RESPONSE_SUCCESS.search(reply):
+                said = re.search(rb"(?im)^output:\s*(.*?)\s*$", reply) or re.search(
+                    rb"(?im)^message:\s*(.*?)\s*$", reply
+                )
+                reason = said[1].decode("utf-8", "replace") if said else "an error"
+                problem = f"Asterisk refused rpt set variable {node}: {quote_for_log(reason)}"
+        return problem
+
+    @staticmethod
+    async def reply(upstream: Upstream, action_id: str) -> bytes:
+        """Asterisk's answer to one of our commands, skipping anything else it sends."""
+        wanted = re.compile(rb"(?im)^actionid:\s*" + re.escape(action_id.encode()) + rb"\s*$")
+        while True:
+            raw = await upstream.read()
+            if raw is None:
+                raise UpstreamError("Asterisk closed the session")
+            if wanted.search(raw):
+                return raw
 
 
 @dataclass
@@ -651,6 +998,44 @@ class Gate:
         self.listening_on = (config.listen, config.port)
         self.writers: set[asyncio.StreamWriter] = set()
         self.sessions: dict[asyncio.StreamWriter, Session] = {}
+        self.stats_task: asyncio.Task | None = None
+
+    @staticmethod
+    def stats_settings(config: Config) -> tuple[object, ...] | None:
+        """Everything the stats publisher uses; a reload that changes none of it leaves it running."""
+        if config.node_stats is None:
+            return None
+        return (
+            config.node_stats, config.local_nodes, config.upstream_host, config.upstream_port,
+            config.upstream_username, config.upstream_secret,
+        )
+
+    def update_stats(self, old: Config | None) -> None:
+        """Start, restart or stop the stats publisher to match the current config.
+
+        `old` is the config before a reload, or None at start. A restart
+        publishes at once, so a new unit or interval shows without waiting.
+        """
+        # A publisher that died of an unexpected error is started again even
+        # when nothing changed, so a reload is the way to revive it.
+        alive = self.stats_task is not None and not self.stats_task.done()
+        if old is not None and alive and self.stats_settings(old) == self.stats_settings(self.config):
+            return
+        if self.stats_task is not None:
+            self.stats_task.cancel()
+            self.stats_task = None
+        if self.config.node_stats is None:
+            if old is not None and old.node_stats is not None:
+                log.info("node stats: off")
+            return
+        self.stats_task = asyncio.create_task(StatsPublisher(self.config, self.config.node_stats).run())
+        self.stats_task.add_done_callback(self.stats_ended)
+
+    @staticmethod
+    def stats_ended(task: asyncio.Task) -> None:
+        """Log a publisher that died of an unexpected error, which would otherwise go unseen."""
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            log.error(f"node stats: stopped by an unexpected error: {type(exc).__name__}: {exc}")
 
     def reload(self, path: str) -> None:
         """Reread the config file; on any error keep the current config and log why.
@@ -665,7 +1050,8 @@ class Gate:
         if (config.listen, config.port) != self.listening_on:
             listen, port = self.listening_on
             log.warning(f"reload: listen and port changes need a restart; still listening as {listen} port {port}")
-        self.config = config
+        old, self.config = self.config, config
+        self.update_stats(old)
         # Revoked sessions are closed now, not at their next action: a client
         # that only listens for events may never send one.
         for writer, session in list(self.sessions.items()):
@@ -893,6 +1279,17 @@ class Gate:
         for writer in list(self.writers):
             writer.close()
 
+    async def stop_stats(self) -> None:
+        """Stop the stats publisher, if running, and close its session, for shutdown."""
+        if self.stats_task is not None:
+            self.stats_task.cancel()
+            try:
+                await self.stats_task
+            except (asyncio.CancelledError, Exception):
+                # An unexpected error was logged when the task died; shut down cleanly anyway.
+                pass
+            self.stats_task = None
+
 
 async def serve(config: Config, path: str) -> None:
     """Listen until SIGTERM or SIGINT; reload the config from `path` on SIGHUP."""
@@ -917,9 +1314,11 @@ async def serve(config: Config, path: str) -> None:
         host, port = sock.getsockname()[:2]
         shown = f"[{host}]" if ":" in host else host
         log.info(f"listening on {shown}:{port}")
+    gate.update_stats(None)
     await stop.wait()
     server.close()
     gate.close_all()
+    await gate.stop_stats()
     await server.wait_closed()
     log.info("stopped")
 

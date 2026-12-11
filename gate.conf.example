@@ -27,7 +27,8 @@ listen = 192.0.2.10
 port = 5038
 
 ; Where Asterisk's AMI listens. Leave these as they are once Asterisk's AMI
-; is on loopback. A change here reaches new dashboard sessions only.
+; is on loopback. A change here reaches new dashboard sessions only (and
+; node stats, which reconnect).
 upstream_host = 127.0.0.1
 upstream_port = 5038
 
@@ -40,8 +41,8 @@ upstream_secret = CHANGE-ME-upstream-secret
 
 ; The AllStar node or nodes this gate serves, separated by commas or spaces.
 ; Every link, disconnect, DTMF or rpt stats command must name one of them as
-; the node that acts. Set this before turning on any action but uptime and
-; rx_audio_stats.
+; the node that acts, and node stats are set on each. Set this before turning
+; on any action but uptime and rx_audio_stats.
 local_nodes = 1999
 
 ; A named group of nodes, usually your club's or your own other nodes. An
@@ -174,3 +175,25 @@ enabled = no
 ; receives. It reads the driver's active USB device, not a node you name.
 [rx_audio_stats]
 enabled = no
+
+
+; Node stats. Not a filter rule: with this on, the gate itself sets the
+; machine's CPU temperature, load, uptime and disk use on each node in
+; local_nodes, every interval, as the rpt variables cpu_temp, cpu_load, cpu_up
+; and DISK (rpt set variable <node> ...). Dashboards that read RptStatus
+; (Supermon, supermon-ng and others) show them on the node's card. They are the
+; variables supermon-ng's node status updater sets, in its format, so turn
+; this on instead of installing that updater, which would need a
+; command-capable AMI login of its own. Leave it off if an updater already
+; runs on the node. The gate also sets cpu_cores, the number of logical CPUs
+; (CPU threads), which dashboards that don't know it ignore. A figure the gate
+; can't read (no temperature sensor, say) is left out, not sent as zero. It
+; uses its own session to Asterisk with the upstream login, retries when
+; Asterisk is down, and logs when it starts, stops, fails or recovers. Needs
+; local_nodes.
+[node_stats]
+enabled = no
+; Seconds between updates: at least 30, 300 if unset.
+interval = 300
+; The unit for cpu_temp: F or C. F if unset, as in supermon-ng's updater.
+temp_unit = F

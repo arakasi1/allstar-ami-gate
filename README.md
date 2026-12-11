@@ -1,7 +1,9 @@
 # allstar-ami-gate
 
 A per-node AMI filtering proxy for AllStarLink 3. It lets a dashboard link and unlink a node
-without the AMI `command` class reaching anything else.
+without the AMI `command` class reaching anything else. It is a filter, plus optional node
+stats: it can also set the node's CPU temperature, load, uptime and disk use as the rpt
+variables dashboards show, so the node needs no separate updater script.
 
 ## The problem
 
@@ -58,6 +60,40 @@ in a command collapse to one space before matching, and only that collapsed text
 Asterisk, so what was checked is exactly what runs.
 
 The gate has no TLS. Run it on a private network or a tailnet, which carries the encryption.
+
+## Node stats
+
+Dashboards that read `RptStatus` (Supermon, supermon-ng and others) show a node's CPU
+temperature, load, uptime and disk use from rpt variables (`cpu_temp`, `cpu_load`, `cpu_up`,
+`DISK`).
+On a stock node, an updater script sets them, and that script needs a command-capable AMI login
+of its own. With `[node_stats]` on (it is off by default), the gate sets them itself, every
+`interval` seconds, on each of its `local_nodes`:
+
+```
+rpt set variable 1999 cpu_up="Up 8 hours, 16 minutes" cpu_load="Load Average: 0.11, 0.13, 0.12" cpu_temp="<span style='background-color:lightgreen;'><b><span style='color: black; font-weight: bold;'>114 F</span></b></span>" DISK="Disk - 7.9G 15% used, 48G remains" cpu_cores=4
+```
+
+- The format is supermon-ng's node status updater's, so dashboards show it unchanged. Turn the
+  section on instead of that updater, not beside it.
+- `cpu_cores` is extra: the number of logical CPUs (CPU threads), so a reader can judge load per
+  CPU. Readers that don't know it ignore it.
+- The figures come from the standard library only: `/proc/uptime`, the load average,
+  `os.statvfs("/")` (shown as `df -h` would), and the CPU's sensor in `/sys/class/hwmon` or
+  `/sys/class/thermal` (GPU and drive sensors are never read). `temp_unit` picks F (the
+  default, as in the updater) or C.
+- A figure the gate can't read, such as a temperature on a machine with no sensor, is left out
+  of the command rather than sent as zero. If only the logical CPU count can be read, the
+  command carries `cpu_cores` alone; if nothing at all can be read, nothing is sent.
+- The gate sends them over a session of its own to Asterisk, with the upstream login, separate
+  from every dashboard's. If Asterisk is down or refuses, the gate retries, first after a
+  second and then less often, up to once per interval. Asterisk forgets rpt variables when it
+  restarts, so the gate notices the dropped session at once and sets them again as soon as
+  Asterisk is back. It logs when it starts, when it stops, and when publishing fails or
+  recovers, not every round. A gate that starts before Asterisk logs one failure and then the
+  recovery.
+- Dashboards still can't send `rpt set variable` themselves: it isn't a command the filter
+  passes.
 
 ## Requirements
 
@@ -119,6 +155,8 @@ In short:
   `local_monitor`, `disconnect`, `disconnect_all`, `dtmf`, `uptime`, `status`,
   `rx_audio_stats`. Each has `enabled` (`yes` or `no`). The link sections also take `targets`:
   `club`, `outside` and node numbers, in any mix.
+- `[node_stats]`: `enabled`, `interval` (seconds, at least 30; 300 if unset) and `temp_unit`
+  (`F` or `C`; `F` if unset). See [Node stats](#node-stats).
 
 Put every comment on a line of its own. The gate refuses a `; comment` after a secret, because
 a secret could itself contain ` ;` and would otherwise be cut short without a word.
@@ -173,8 +211,8 @@ read = call
 write = command
 ```
 
-- `write = command` lets the gate send the commands it has approved. This is the class that
-  runs anything, which is why only the gate holds it, and only on loopback.
+- `write = command` lets the gate send the commands it has approved, and set node stats. This
+  is the class that runs anything, which is why only the gate holds it, and only on loopback.
 - `RptStatus`, `RptLocalNodes`, `Ping`, `Events` and `Logoff` need no class.
 - `read = call` is enough for Allmon3's and SM-Elite's node cards (links and keyed state) and
   for app_rpt's key events (`RPT_RXKEYED`, `RPT_TXKEYED`, `RPT_ETXKEYED`). If a dashboard
@@ -207,6 +245,10 @@ dropping anyone:
 - A change to `listen` or `port` needs a restart (`systemctl restart`). The gate logs a
   warning and applies the rest of the file.
 - A change to the `upstream_*` settings reaches new sessions only.
+- `[node_stats]` turned on or off, or a new `interval` or `temp_unit`, applies at once:
+  the gate reopens its own stats session (or closes it) and publishes straight away. A change
+  to `local_nodes` or the `upstream_*` settings does the same for node stats. Dashboard
+  sessions are not touched.
 - If the new file is bad, the gate keeps the old config and logs why.
 
 `systemctl reload` reports success either way. Check the journal for `reloaded:` or
@@ -233,6 +275,10 @@ WARNING: refused: login="viewer" source=192.0.2.20 action="Command" command="rpt
 WARNING: login refused: login="viewer" source=192.0.2.20 reason=wrong secret
 ERROR: reload failed, keeping the old config: config error: [login:viewer] unknown setting: bogus
 INFO: reloaded: /etc/allstar-ami-gate/gate.conf
+INFO: node stats: publishing every 300 seconds to 1999
+WARNING: node stats: cannot publish: Asterisk refused the gate's upstream login; retrying
+INFO: node stats: publishing again
+INFO: node stats: off
 ```
 
 If a dashboard misbehaves behind the gate, its `refused:` lines show what it asked for.
