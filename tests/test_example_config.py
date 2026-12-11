@@ -40,6 +40,11 @@ COMMANDS = (
     ("rpt fun 1999 *31998", "dtmf"),
     ("core show uptime", "uptime"),
     ("core show uptime seconds", "uptime"),
+    ("core show version", "status"),
+    ("rpt stats 1999", "status"),
+    ("rpt lstats 1999", "status"),
+    ("radio tune menu-support Y", "rx_audio_stats"),
+    ("susb tune menu-support Y", "rx_audio_stats"),
 )
 
 

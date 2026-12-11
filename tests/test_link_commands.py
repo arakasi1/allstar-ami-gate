@@ -1,4 +1,7 @@
-"""Telling a repeater to dial: link commands for write logins, and uptime."""
+"""Telling a repeater to dial: link commands for write logins, and uptime.
+
+The other read-only polls, [status] and [rx_audio_stats], are in test_status_commands.
+"""
 
 from __future__ import annotations
 
@@ -20,7 +23,7 @@ from tests.harness import (
 # The gate's action sections, duplicated on purpose: tests don't import the gate.
 # Link sections take targets; the rest take only `enabled`.
 LINK_SECTIONS = ("connect", "connect_permanent", "monitor", "monitor_permanent", "local_monitor", "disconnect")
-SWITCH_SECTIONS = ("disconnect_all", "dtmf", "uptime")
+SWITCH_SECTIONS = ("disconnect_all", "dtmf", "uptime", "status", "rx_audio_stats")
 
 
 def link_config(upstream_port: int, enabled: tuple[str, ...] = (), targets: str = "club, 1997") -> str:
@@ -419,6 +422,17 @@ class NoActionSectionsTests(LinkTestCase):
         reply = await self.assert_command_refused("rpt fun 1999 *31998")
         self.assertEqual(header(reply, "message"), "dtmf is not enabled")
 
+    async def test_the_read_only_polls_are_off_when_their_sections_are_left_out(self) -> None:
+        # Configs written before [status] and [rx_audio_stats] existed keep loading.
+        for text, section in (
+            ("core show version", "status"),
+            ("rpt stats 1999", "status"),
+            ("radio tune menu-support Y", "rx_audio_stats"),
+        ):
+            with self.subTest(text=text):
+                reply = await self.assert_command_refused(text, "viewer", VIEWER_SECRET)
+                self.assertEqual(header(reply, "message"), f"{section} is not enabled")
+
 
 class AllButDtmfOnTests(LinkTestCase):
     ENABLED = tuple(s for s in (*LINK_SECTIONS, *SWITCH_SECTIONS) if s != "dtmf")
@@ -462,7 +476,7 @@ class EverythingOnTests(LinkTestCase):
                     await self.assert_passed(text, " ".join(text.split()), user, secret)
 
     async def test_uptime_near_misses_are_refused(self) -> None:
-        for text in ("core show uptime x", "core show version", "core show uptime seconds; core restart now"):
+        for text in ("core show uptime x", "core show uptimes", "core show uptime seconds; core restart now"):
             with self.subTest(text=text):
                 await self.assert_command_refused(text, "viewer", VIEWER_SECRET)
 
@@ -574,13 +588,22 @@ class LinkConfigTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_bad(self.good().replace("local_nodes = 1999", "local_nodes = 1999, 19x9"), "local_nodes")
 
     async def test_switch_section_without_local_nodes_exits_non_zero(self) -> None:
-        for section in ("disconnect_all", "dtmf"):
+        # [status] runs rpt stats and rpt lstats on a local node.
+        for section in ("disconnect_all", "dtmf", "status"):
             with self.subTest(section=section):
                 text = link_config(5038, (section,)).replace("local_nodes = 1999\n", "")
                 await self.assert_bad(text, f"[{section}]", "local_nodes")
 
+    async def test_sections_that_name_no_node_start_without_local_nodes(self) -> None:
+        # start() raises if the gate exits on its config.
+        for section in ("uptime", "rx_audio_stats"):
+            with self.subTest(section=section):
+                gate = GateProcess(link_config(5038, (section,)).replace("local_nodes = 1999\n", ""))
+                await gate.start()
+                await gate.stop()
+
     async def test_targets_in_a_switch_section_exits_non_zero(self) -> None:
-        for section in ("disconnect_all", "dtmf"):
+        for section in ("disconnect_all", "dtmf", "status", "rx_audio_stats"):
             with self.subTest(section=section):
                 text = self.good().replace(f"[{section}]\nenabled = no\n", f"[{section}]\nenabled = no\ntargets = club\n")
                 await self.assert_bad(text, f"[{section}]", "targets")

@@ -73,9 +73,22 @@ LINK_SECTIONS = frozenset(LINK_CODES.values())
 DISCONNECT_ALL_SECTION = "disconnect_all"
 DTMF_SECTION = "dtmf"
 UPTIME_SECTION = "uptime"
+STATUS_SECTION = "status"
+RX_AUDIO_STATS_SECTION = "rx_audio_stats"
 # Sections that are only switched on or off: they take no targets.
-SWITCH_SECTIONS = frozenset({DISCONNECT_ALL_SECTION, DTMF_SECTION, UPTIME_SECTION})
+SWITCH_SECTIONS = frozenset(
+    {DISCONNECT_ALL_SECTION, DTMF_SECTION, UPTIME_SECTION, STATUS_SECTION, RX_AUDIO_STATS_SECTION}
+)
+# Sections whose commands name no node, so they need no local_nodes.
+NODELESS_SECTIONS = frozenset({UPTIME_SECTION, RX_AUDIO_STATS_SECTION})
 UPTIME_COMMANDS = frozenset({"core show uptime", "core show uptime seconds"})
+STATUS_COMMANDS = frozenset({"core show version"})
+STATUS_NODE_COMMAND = re.compile(r"rpt l?stats ([0-9]+)")
+# chan_usbradio's and chan_simpleusb's tune menu, item Y: one line of RX audio
+# stats for the active device; it changes no setting. The drivers act on the
+# first character only (Yfoo would run Y too) and lowercase y waits for input,
+# so only the exact text passes.
+RX_AUDIO_STATS_COMMANDS = frozenset({"radio tune menu-support Y", "susb tune menu-support Y"})
 # ASCII digits only: \d and int() also accept other scripts' digits, which
 # would let a look-alike node number pass the check.
 NODE_NUMBER = re.compile(r"[0-9]+")
@@ -245,8 +258,7 @@ def load_config(path: str) -> Config:
         if section in SWITCH_SECTIONS:
             _check_keys(section, values, {"enabled"})
             if _enabled(section, values):
-                # Uptime names no node; every other action is sent to a local one.
-                if section != UPTIME_SECTION and not local_nodes:
+                if section not in NODELESS_SECTIONS and not local_nodes:
                     raise ConfigError(f"[{section}] is enabled but [general] local_nodes is missing")
                 enabled.add(section)
             continue
@@ -367,6 +379,22 @@ def _node_command(text: str) -> tuple[str, str, str | None] | None:
     return None
 
 
+def _poll_command(text: str) -> tuple[str, str | None] | None:
+    """Match normalised text against the read-only commands dashboards poll.
+
+    Returns (section, local node or None), or None for anything else.
+    """
+    if text in UPTIME_COMMANDS:
+        return UPTIME_SECTION, None
+    if text in STATUS_COMMANDS:
+        return STATUS_SECTION, None
+    if match := STATUS_NODE_COMMAND.fullmatch(text):
+        return STATUS_SECTION, match[1]
+    if text in RX_AUDIO_STATS_COMMANDS:
+        return RX_AUDIO_STATS_SECTION, None
+    return None
+
+
 def judge_command(config: Config, login: Login, command: str | None) -> Verdict:
     """Decide whether a logged-in client's Command may reach Asterisk.
 
@@ -374,12 +402,16 @@ def judge_command(config: Config, login: Login, command: str | None) -> Verdict:
     ever sent, so what was checked is exactly what runs.
     """
     text = " ".join((command or "").split())
-    if text in UPTIME_COMMANDS:
-        # A dashboard polls uptime (SM-Elite every tenth poll), so it is a poll
-        # like RptStatus, logged neither way; it is read-only either way.
-        if UPTIME_SECTION not in config.enabled:
-            return Verdict(None, "uptime is not enabled", logged=False)
-        return Verdict(text, "uptime", logged=False)
+    if poll := _poll_command(text):
+        # Read-only, so any login may run it. Dashboards poll these (Allmon3's
+        # keepalive every minute, SM-Elite's RX meter several times a second),
+        # so like RptStatus they are logged neither way.
+        section, local = poll
+        if section not in config.enabled:
+            return Verdict(None, f"{section} is not enabled", logged=False)
+        if local is not None and local not in config.local_nodes:
+            return Verdict(None, f"{local} is not a local node", logged=False)
+        return Verdict(text, section, logged=False)
     parsed = _node_command(text)
     if parsed is None:
         return Verdict(None, "Command not permitted by the gate")

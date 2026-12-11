@@ -39,8 +39,9 @@ upstream_username = allstar-ami-gate
 upstream_secret = CHANGE-ME-upstream-secret
 
 ; The AllStar node or nodes this gate serves, separated by commas or spaces.
-; Every link, disconnect or DTMF command must name one of them as the node
-; that acts. Set this before turning on any action but uptime.
+; Every link, disconnect, DTMF or rpt stats command must name one of them as
+; the node that acts. Set this before turning on any action but uptime and
+; rx_audio_stats.
 local_nodes = 1999
 
 ; A named group of nodes, usually your club's or your own other nodes. An
@@ -71,9 +72,9 @@ secret = CHANGE-ME-viewer-secret
 ; (192.0.2.20, 198.51.100.0/24, 2001:db8::5), separated by commas or spaces.
 ; A connection from anywhere else is refused.
 permit = 192.0.2.20
-; "read" or "write". A read login may only poll status: every command is
-; refused to it, even one turned on below. Use write only for a dashboard
-; that must link, unlink or send DTMF.
+; "read" or "write". A read login may only poll status: every link,
+; disconnect and DTMF command is refused to it, even one turned on below.
+; Use write only for a dashboard that must link, unlink or send DTMF.
 mode = read
 
 ; A login that may send the commands turned on below. Its settings work as
@@ -84,8 +85,10 @@ permit = 192.0.2.21
 mode = write
 
 
-; Actions. Each section below allows one kind of command, for write logins
-; only. Every one is off until its "enabled" says yes.
+; Actions. Each section below allows one kind of command. The link,
+; disconnect and DTMF sections serve write logins only; uptime, status and
+; rx_audio_stats only read, so they serve any login. Every one is off until
+; its "enabled" says yes.
 ;
 ; The link sections also take "targets": the nodes the command may name, as
 ; "club", "outside" and node numbers in any mix, separated by commas or
@@ -154,4 +157,20 @@ enabled = no
 ; "core show uptime seconds". Some dashboards poll it and show an error
 ; without it; it changes nothing on the node.
 [uptime]
+enabled = no
+
+; Status: lets any login, read or write, run "core show version",
+; "rpt stats <node>" and "rpt lstats <node>", for a node in local_nodes. They
+; show the Asterisk version, the node's counters and its links' statistics,
+; and change nothing. Allmon3 sends "core show version" as a keepalive, and
+; SM-Elite's System page asks for all three. Needs local_nodes.
+[status]
+enabled = no
+
+; RX audio stats: lets any login, read or write, run "radio tune
+; menu-support Y" (usbradio) and "susb tune menu-support Y" (simpleusb).
+; Each prints one line of receive audio levels and changes no setting.
+; SM-Elite's RX level meter polls it several times a second while the node
+; receives. It reads the driver's active USB device, not a node you name.
+[rx_audio_stats]
 enabled = no

@@ -35,13 +35,17 @@ replies and events come back unchanged.
 |---|---|
 | `Ping`, `Logoff`, `Events`, `RptStatus`, `RptLocalNodes` | any logged-in login |
 | `Command: core show uptime` and `core show uptime seconds` | `[uptime]` is on (any login) |
+| `Command: core show version`, `rpt stats <node>`, `rpt lstats <node>` | `[status]` is on (any login) |
+| `Command: radio tune menu-support Y`, `susb tune menu-support Y` (RX audio levels) | `[rx_audio_stats]` is on (any login) |
 | `Command: rpt cmd <node> ilink <code> <target>`, codes 3, 13, 2, 12, 8, 18, 1, 11 | write login, that code's section is on, `<target>` is in its `targets` |
 | `Command: rpt cmd <node> ilink 6` (disconnect all) | write login, `[disconnect_all]` is on |
 | `Command: rpt fun <node> <digits>` (DTMF: 0–9 `*` `#` A–D, at most 32) | write login, `[dtmf]` is on |
 | anything else: other actions, other CLI commands | never |
 
-`<node>` must be one of the config's `local_nodes`. A read login is refused every command,
-even one that is turned on. Every action is off until the config turns it on.
+`<node>` must be one of the config's `local_nodes`. A read login is refused every link,
+disconnect and DTMF command, even one that is turned on; it may run only the read-only
+commands of `[uptime]`, `[status]` and `[rx_audio_stats]`. Every action is off until the config
+turns it on.
 
 A refusal is an ordinary AMI error (`Response: Error` with a `Message:` saying why, and the
 request's `ActionID`), so dashboards handle it as they would any failed command. A refused
@@ -112,9 +116,9 @@ In short:
 - `[login:NAME]`: one per dashboard or person, with `secret`, `permit` (the addresses or
   networks it may connect from) and `mode` (`read` or `write`).
 - One section per action: `connect`, `connect_permanent`, `monitor`, `monitor_permanent`,
-  `local_monitor`, `disconnect`, `disconnect_all`, `dtmf`, `uptime`. Each has `enabled`
-  (`yes` or `no`). The link sections also take `targets`: `club`, `outside` and node numbers,
-  in any mix.
+  `local_monitor`, `disconnect`, `disconnect_all`, `dtmf`, `uptime`, `status`,
+  `rx_audio_stats`. Each has `enabled` (`yes` or `no`). The link sections also take `targets`:
+  `club`, `outside` and node numbers, in any mix.
 
 Put every comment on a line of its own. The gate refuses a `; comment` after a secret, because
 a secret could itself contain ` ;` and would otherwise be cut short without a word.
@@ -214,9 +218,10 @@ it.
 ## Logging
 
 The gate logs to stderr, one line per event in the form `LEVEL: message`; under systemd it lands
-in the journal (`journalctl -u allstar-ami-gate`). It logs every login, every reload, and every command it
-allows or refuses except polls: `RptStatus`, `Ping`, uptime and the like are not logged,
-whether allowed or refused. Secrets never are. Client text is quoted, so it can't forge other fields.
+in the journal (`journalctl -u allstar-ami-gate`). It logs every login, every reload, and every
+command it allows or refuses except polls: `RptStatus`, `Ping`, and the commands of `[uptime]`,
+`[status]` and `[rx_audio_stats]` are not logged, whether allowed or refused. Secrets never are.
+Client text is quoted, so it can't forge other fields.
 
 ```
 INFO: listening on 192.0.2.10:5038
@@ -234,9 +239,6 @@ If a dashboard misbehaves behind the gate, its `refused:` lines show what it ask
 
 Some refusals are routine:
 
-- Allmon3 1.11 sends `core show version` as a keepalive about once a minute on each node it
-  watches while no one has that node's page open. The gate refuses it, Allmon3 carries on, and
-  the `refused:` line repeats.
 - SM-Elite's "Disconnect first" is a disconnect all (`ilink 6`) before the new link. With
   `[disconnect_all]` off, the gate refuses it, and SM-Elite sends the new link anyway, so the
   old links stay up beside it (arakasi1/sm-elite#54).
