@@ -334,7 +334,7 @@ class GateProcess:
 
 
 async def run_gate_to_exit(config_text: str) -> tuple[int, str]:
-    """Start a gate expected to refuse its config; return (exit code, output)."""
+    """Start a gate expected to exit on its own (a bad config, say); return (exit code, output)."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "gate.conf"
         path.write_text(config_text)

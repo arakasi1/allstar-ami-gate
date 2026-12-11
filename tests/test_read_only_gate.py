@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import os
 import socket
 import textwrap
 import unittest
@@ -441,6 +443,27 @@ class ConfigTests(unittest.IsolatedAsyncioTestCase):
         text = self.BASE.format(secret="x").replace(f"secret = {VIEWER_SECRET}\n", "secret = viewer-Hidden-S3cret ; note\n")
         out = await self.assert_bad(text, "login:viewer", "secret")
         self.assertNotIn("Hidden-S3cret", out)
+
+
+class ListenFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_an_address_the_machine_lacks_exits_1_with_the_os_reason(self) -> None:
+        # At boot a tailnet address may not exist yet; the line must say so.
+        text = default_config(5038).replace("listen = 127.0.0.1", "listen = 192.0.2.10").replace("port = 0", "port = 5038")
+        code, out = await run_gate_to_exit(text)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"cannot listen on 192.0.2.10:5038: {os.strerror(errno.EADDRNOTAVAIL)}", out)
+        self.assertNotIn("None", out)
+
+    async def test_a_port_in_use_exits_1_with_the_os_reason(self) -> None:
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            port = taken.getsockname()[1]
+            code, out = await run_gate_to_exit(default_config(5038).replace("port = 0", f"port = {port}"))
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"cannot listen on 127.0.0.1:{port}:", out)
+        self.assertIn(os.strerror(errno.EADDRINUSE).lower(), out.lower())
+        self.assertNotIn("None", out)
 
 
 class InlineCommentTests(GateTestCase):

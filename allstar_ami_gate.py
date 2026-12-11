@@ -14,10 +14,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import configparser
+import errno
 import hmac
 import ipaddress
 import json
 import logging
+import os
 import re
 import signal
 import sys
@@ -851,7 +853,16 @@ async def serve(config: Config, path: str) -> None:
         loop.add_signal_handler(sig, stop.set)
     # Before "listening on": until it is set, SIGHUP's default action kills the gate.
     loop.add_signal_handler(signal.SIGHUP, gate.reload, path)
-    server = await asyncio.start_server(gate.handle, config.listen, config.port, limit=STREAM_LIMIT)
+    try:
+        server = await asyncio.start_server(gate.handle, config.listen, config.port, limit=STREAM_LIMIT)
+    except OSError as exc:
+        if exc.errno is not None:
+            raise
+        # asyncio skips each address that fails with EADDRNOTAVAIL and, when
+        # none is left, raises an OSError with no errno, dropping the reason.
+        # That is the usual boot failure (the tailnet address isn't up yet), so
+        # put the reason back for the log line.
+        raise OSError(errno.EADDRNOTAVAIL, os.strerror(errno.EADDRNOTAVAIL)) from exc
     for sock in server.sockets:
         host, port = sock.getsockname()[:2]
         shown = f"[{host}]" if ":" in host else host
@@ -880,7 +891,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         asyncio.run(serve(config, args.config))
     except OSError as exc:
-        log.error(f"cannot listen on {config.listen}:{config.port}: {exc.strerror}")
+        log.error(f"cannot listen on {config.listen}:{config.port}: {exc.strerror or exc}")
         return 1
     return 0
 
