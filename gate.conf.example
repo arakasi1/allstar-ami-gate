@@ -130,7 +130,9 @@ targets =
 
 ; Disconnect all: drop every link the node has at once (rpt cmd <node>
 ; ilink 6). It takes no targets. Turn it on only if a dashboard needs a
-; one-click "drop everything".
+; one-click "drop everything", or for SM-Elite's "Disconnect first", which
+; drops every link this way before making the new one. With this off, that
+; drop is refused and the new link is added beside the old ones.
 [disconnect_all]
 enabled = no
 

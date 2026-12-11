@@ -142,8 +142,19 @@ other address must move to 127.0.0.1.
 
 ## The upstream AMI login
 
-Add one login to `manager.conf` for the gate. Its name and secret go in the gate's
-`upstream_username` and `upstream_secret`:
+Two things about `manager.conf` on a stock ASL3 node, before you add a login that can run
+anything:
+
+- **Every user on the node can read it** (mode 0644, owner `asterisk`). Anyone with a shell
+  account could read the gate's secret and reach the AMI on loopback. To close that, run
+  `sudo chmod 640 /etc/asterisk/manager.conf`; Asterisk, the owner, can still read it. AllScan
+  runs as `www-data` and reads its AMI login from this file unless AllScan's Cfgs tab sets one,
+  so set it there first.
+- **AllScan uses the first login in the file that has a secret.** Add the gate's login after
+  the ones already there, or AllScan runs on it.
+
+Add one login to `manager.conf` for the gate, after the existing ones. Its name and secret go
+in the gate's `upstream_username` and `upstream_secret`:
 
 ```ini
 [allstar-ami-gate]
@@ -157,14 +168,21 @@ write = command
 - `write = command` lets the gate send the commands it has approved. This is the class that
   runs anything, which is why only the gate holds it, and only on loopback.
 - `RptStatus`, `RptLocalNodes`, `Ping`, `Events` and `Logoff` need no class.
-- `read = call` has been enough for Allmon3's node card (links and keyed state). If a
-  dashboard behind the gate misses events, add the class it needs. The gate passes every event
-  Asterisk sends to every logged-in dashboard, read logins included, so add only what a
-  dashboard needs.
+- `read = call` is enough for Allmon3's and SM-Elite's node cards (links and keyed state) and
+  for app_rpt's key events (`RPT_RXKEYED`, `RPT_TXKEYED`, `RPT_ETXKEYED`). If a dashboard
+  behind the gate misses events, add the class it needs. The gate passes every event Asterisk
+  sends to every logged-in dashboard, read logins included, so add only what a dashboard needs.
 
-Load the change with `sudo asterisk -rx "manager reload"`, which should reread `manager.conf`
-and rebind the listener. Check with `sudo ss -ltnp | grep 5038` that Asterisk is on 127.0.0.1;
-if it isn't, restart Asterisk. Then start or restart the gate.
+Load the change with `sudo asterisk -rx "manager reload"`. It rereads `manager.conf` and moves
+the listener to 127.0.0.1 without a restart. Check with `sudo ss -ltnp | grep 5038`; if
+Asterisk isn't on 127.0.0.1, restart it. Then start or restart the gate.
+
+**Then restart Asterisk** (`sudo systemctl restart asterisk`, at a quiet moment: the node drops
+its links for a moment). `manager reload` keeps open sessions, so dashboards that were
+connected before the move stay connected straight to Asterisk, bypassing the gate with
+whatever classes their old logins have, until they reconnect. Check with
+`sudo asterisk -rx "manager show connected"`: once every dashboard goes through the gate, every
+session in that list comes from 127.0.0.1, either the gate's login or the node's own programs.
 
 Point each dashboard at the node's address, port 5038, with its gate login.
 
@@ -209,6 +227,17 @@ INFO: reloaded: /etc/allstar-ami-gate/gate.conf
 ```
 
 If a dashboard misbehaves behind the gate, its `refused:` lines show what it asked for.
+
+Some refusals are routine:
+
+- Allmon3 1.11 sends `core show version` as a keepalive about once a minute on each node it
+  watches while no one has that node's page open. The gate refuses it, Allmon3 carries on, and
+  the `refused:` line repeats.
+- SM-Elite's "Disconnect first" is a disconnect all (`ilink 6`) before the new link. With
+  `[disconnect_all]` off, the gate refuses it, and SM-Elite sends the new link anyway, so the
+  old links stay up beside it (arakasi1/sm-elite#54).
+- Allmon3 1.11 shows a refused command under a green "Command Successful", with "ERR: command
+  output responded with something I didn't understand". The journal has the reason.
 
 Exit codes: 2 for a bad config at start, 1 if the gate can't listen, 0 after a clean stop.
 
