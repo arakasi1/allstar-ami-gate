@@ -44,7 +44,9 @@ replies and events come back unchanged.
 even one that is turned on. Every action is off until the config turns it on.
 
 A refusal is an ordinary AMI error (`Response: Error` with a `Message:` saying why, and the
-request's `ActionID`), so dashboards handle it as they would any failed command.
+request's `ActionID`), so dashboards handle it as they would any failed command. A refused
+`Command` also repeats the reason in an `Output:` line, as Asterisk 20 does for a CLI command
+that fails; Allmon3 reads only that line.
 
 The gate also refuses a CR or LF inside a header value, a repeated `Action` or `Command`
 header, and oversized messages. Header names match without regard to case. Runs of whitespace
@@ -238,8 +240,8 @@ Some refusals are routine:
 - SM-Elite's "Disconnect first" is a disconnect all (`ilink 6`) before the new link. With
   `[disconnect_all]` off, the gate refuses it, and SM-Elite sends the new link anyway, so the
   old links stay up beside it (arakasi1/sm-elite#54).
-- Allmon3 1.11 shows a refused command under a green "Command Successful", with "ERR: command
-  output responded with something I didn't understand". The journal has the reason.
+- Allmon3 1.11 shows a refused command's reason under a green "Command Successful". The banner
+  is Allmon3's: it is green whenever Allmon3's backend answers.
 
 Exit codes: 2 for a bad config at start, 1 if the gate can't listen, 0 after a clean stop.
 

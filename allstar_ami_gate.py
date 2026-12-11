@@ -435,14 +435,21 @@ class Message:
         return "".join(f"{k}: {v}\r\n" for k, v in self.headers).encode() + b"\r\n"
 
 
-async def send_reply(writer: asyncio.StreamWriter, response: str, action_id: str | None, message: str) -> None:
+async def send_reply(
+    writer: asyncio.StreamWriter, response: str, action_id: str | None, message: str, action: str = ""
+) -> None:
     """Send a gate-made AMI reply, echoing ActionID when the client sent one.
+
+    `action` is the request's Action, lower-cased. An error answering a Command
+    repeats the message in an Output: line, as Asterisk 20 answers a CLI
+    command that fails: some dashboards (Allmon3) read only that line.
 
     Draining every time pauses a client that has stopped reading, instead of
     letting replies pile up in memory.
     """
     echo = f"ActionID: {action_id}\r\n" if action_id is not None else ""
-    writer.write(f"Response: {response}\r\n{echo}Message: {message}\r\n\r\n".encode())
+    shown = f"Output: {message}\r\n" if response == "Error" and action == "command" else ""
+    writer.write(f"Response: {response}\r\n{echo}Message: {message}\r\n{shown}\r\n".encode())
     await writer.drain()
 
 
@@ -683,7 +690,7 @@ class Gate:
                         await send_reply(writer, "Error", refusal.action_id, refusal.message)
                         return
                     self.log_refused(None, login, source, refusal.message)
-                    await send_reply(writer, "Error", refusal.action_id, refusal.message)
+                    await send_reply(writer, "Error", refusal.action_id, refusal.message, refusal.action)
                     if refusal.close:
                         return
                     continue
@@ -725,7 +732,7 @@ class Gate:
                     else:
                         if action not in PASS_ANY:
                             self.log_refused(message, None, source, "not logged in")
-                        await send_reply(writer, "Error", action_id, "Authentication Required")
+                        await send_reply(writer, "Error", action_id, "Authentication Required", action)
                     continue
 
                 # A reload keeps this current (a changed mode applies) or ends the
@@ -745,7 +752,7 @@ class Gate:
                     if verdict.text is None:
                         if verdict.logged:
                             self.log_refused(message, login, source, verdict.reason)
-                        await send_reply(writer, "Error", action_id, verdict.reason)
+                        await send_reply(writer, "Error", action_id, verdict.reason, action)
                         continue
                     # Built fresh: only the checked text and the ActionID go upstream,
                     # never other headers the client added.

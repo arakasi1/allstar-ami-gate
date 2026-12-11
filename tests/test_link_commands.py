@@ -472,6 +472,58 @@ class EverythingOnTests(LinkTestCase):
         self.assertNotIn("uptime", out)
 
 
+class RefusalOutputTests(LinkTestCase):
+    """A refused Command also carries its reason in Output:, where Allmon3 reads it."""
+
+    ENABLED = ("connect",)
+
+    def assert_reason(self, reply: str, reason: str) -> None:
+        self.assertEqual(header(reply, "response"), "Error", reply)
+        self.assertEqual(header(reply, "actionid"), "c1", reply)
+        self.assertEqual(header(reply, "message"), reason, reply)
+        self.assertEqual(header(reply, "output"), reason, reply)
+
+    async def test_a_read_login_refused_a_command_gets_the_reason_in_output(self) -> None:
+        reply = await self.assert_command_refused("rpt cmd 1999 ilink 3 1998", "viewer", VIEWER_SECRET)
+        self.assert_reason(reply, "login is read-only")
+
+    async def test_a_target_not_in_the_list_gets_the_reason_in_output(self) -> None:
+        self.assert_reason(await self.assert_command_refused("rpt cmd 1999 ilink 3 1995"), "1995 is not in connect targets")
+
+    async def test_an_unknown_cli_command_gets_the_reason_in_output(self) -> None:
+        self.assert_reason(await self.assert_command_refused("core restart now"), "Command not permitted by the gate")
+
+    async def test_a_malformed_command_gets_the_reason_in_output(self) -> None:
+        raw = build(("Action", "Command"), ("Command", "core show uptime"), ("Command", "core restart now"), ("ActionID", "c1"))
+        reply = await self.assert_refused(raw, "c1", "writer", WRITER_SECRET)
+        self.assert_reason(reply, "Duplicate Command header")
+
+    async def test_a_command_before_login_gets_the_reason_in_output(self) -> None:
+        client = await self.client()
+        reply = await client.request(("Action", "Command"), ("Command", "core show uptime"), ("ActionID", "c1"))
+        self.assert_reason(reply, "Authentication Required")
+
+    async def test_a_lower_or_upper_case_command_without_an_action_id_gets_output(self) -> None:
+        # Allmon3 sends "Action: COMMAND".
+        client, upstream = await self.logged_in("writer", WRITER_SECRET)
+        reply = await client.request(("Action", "COMMAND"), ("Command", "core restart now"))
+        self.assertEqual(header(reply, "output"), "Command not permitted by the gate", reply)
+        self.assertIsNone(header(reply, "actionid"), reply)
+        await self.sync(client, upstream)
+        self.assertEqual(upstream.actions(), ["Login", "Ping"])
+
+    async def test_a_refused_unknown_action_has_no_output(self) -> None:
+        raw = build(("Action", "Originate"), ("Channel", "Local/1@x"), ("ActionID", "c1"))
+        reply = await self.assert_refused(raw, "c1", "writer", WRITER_SECRET)
+        self.assertEqual(header(reply, "message"), "Action Originate not permitted by the gate", reply)
+        self.assertIsNone(header(reply, "output"), reply)
+
+    async def test_the_output_line_is_not_logged(self) -> None:
+        await self.assert_command_refused("core restart now")
+        out = await self.stop_gate()
+        self.assertEqual(out.count("Command not permitted by the gate"), 1, out)
+
+
 class LinkConfigTests(unittest.IsolatedAsyncioTestCase):
     """Start-up errors in the action sections. Each config is the good one, broken once."""
 
