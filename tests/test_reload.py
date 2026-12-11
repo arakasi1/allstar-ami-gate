@@ -218,6 +218,16 @@ class BadReloadTests(ReloadTestCase):
         for secret in (UPSTREAM_SECRET, VIEWER_SECRET, WRITER_SECRET):
             self.assertNotIn(secret, out)
 
+    async def test_a_placeholder_secret_keeps_the_old_config(self) -> None:
+        client, upstream = await self.logged_in("writer", WRITER_SECRET)
+        placeholder = self.config(enabled=()).replace(f"secret = {WRITER_SECRET}", "secret = CHANGE-ME-writer-secret")
+        line = await self.gate.reload(placeholder)
+        self.assertIn("reload failed", line)
+        self.assertIn("[login:writer] secret is still the example's placeholder", line)
+        self.assert_forwarded(await self.send_command(client, upstream), upstream)
+        await self.logged_in("writer", WRITER_SECRET)
+        self.assertNotIn("CHANGE-ME", await self.stop_gate())
+
 
 class ListenAndUpstreamReloadTests(ReloadTestCase):
     async def test_a_changed_port_needs_a_restart_but_the_rest_applies(self) -> None:

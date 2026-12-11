@@ -23,6 +23,9 @@ GENERAL_KEYS = {
 }
 LOGIN_KEYS = {"secret", "permit", "mode"}
 
+# A secret for each of the example's logins, standing in for the CHANGE-ME ones.
+LOGIN_SECRETS = {"viewer": "viewer-S3cret", WRITE_LOGIN: "operator-S3cret"}
+
 # Every command shape the gate knows, with the section that must be off for it.
 COMMANDS = (
     ("rpt cmd 1999 ilink 3 1998", "connect"),
@@ -47,14 +50,6 @@ def section_of(text: str, section: str) -> tuple[int, int]:
     return start, start + following.start() if following else len(text)
 
 
-def setting(text: str, section: str, key: str) -> str:
-    """The value of one `key = value` line in a section, as written."""
-    start, end = section_of(text, section)
-    match = re.search(rf"(?m)^{key} = (.*)$", text[start:end])
-    assert match, f"[{section}] has no {key} line"
-    return match[1]
-
-
 def override(text: str, section: str, key: str, value: str) -> str:
     """Replace the one `key = ...` line in a section, failing if it isn't there exactly once.
 
@@ -64,6 +59,14 @@ def override(text: str, section: str, key: str, value: str) -> str:
     body, count = re.subn(rf"(?m)^{key} = .*$", f"{key} = {value}", text[start:end])
     assert count == 1, f"[{section}] has {count} {key} lines"
     return text[:start] + body + text[end:]
+
+
+def with_secrets(text: str) -> str:
+    """The example with every CHANGE-ME secret replaced, as a sysop must before starting it."""
+    text = override(text, "general", "upstream_secret", UPSTREAM_SECRET)
+    for login, secret in LOGIN_SECRETS.items():
+        text = override(text, f"login:{login}", "secret", secret)
+    return text
 
 
 class ExampleConfigFileTests(unittest.IsolatedAsyncioTestCase):
@@ -81,10 +84,16 @@ class ExampleConfigFileTests(unittest.IsolatedAsyncioTestCase):
         for section in logins:
             self.assertEqual(set(parser[section]), LOGIN_KEYS, section)
 
-    async def test_loads_as_shipped(self) -> None:
-        # Untouched, it names a documentation address no test machine has, so
-        # the gate gets past the config (exit 2) and fails only to listen (exit 1).
+    async def test_refused_as_shipped_for_its_placeholder_secrets(self) -> None:
         code, output = await run_gate_to_exit(EXAMPLE.read_text())
+        self.assertEqual(code, 2, output)
+        self.assertIn("config error: [general] upstream_secret is still the example's placeholder", output)
+        self.assertNotIn("CHANGE-ME", output)
+
+    async def test_loads_once_the_secrets_are_set(self) -> None:
+        # It names a documentation address no test machine has, so a gate that
+        # accepts the config still exits, with 1 (can't listen) rather than 2.
+        code, output = await run_gate_to_exit(with_secrets(EXAMPLE.read_text()))
         self.assertEqual(code, 1, output)
         self.assertIn("cannot listen on 192.0.2.10:5038", output)
 
@@ -93,7 +102,7 @@ class ExampleConfigTests(GateTestCase):
     """A gate started on the example file, changed only where a test must reach it."""
 
     def make_config(self, upstream_port: int) -> str:
-        text = EXAMPLE.read_text()
+        text = with_secrets(EXAMPLE.read_text())
         # A test can't bind the node's address, and the fake AMI takes only the
         # harness's upstream login.
         for key, value in (
@@ -102,14 +111,13 @@ class ExampleConfigTests(GateTestCase):
             ("upstream_host", "127.0.0.1"),
             ("upstream_port", str(upstream_port)),
             ("upstream_username", UPSTREAM_USER),
-            ("upstream_secret", UPSTREAM_SECRET),
         ):
             text = override(text, "general", key, value)
         return override(text, f"login:{WRITE_LOGIN}", "permit", "127.0.0.1")
 
     def write_secret(self) -> str:
-        """The write login's secret, as shipped."""
-        return setting(self.gate.config_path.read_text(), f"login:{WRITE_LOGIN}", "secret")
+        """The write login's secret, as set by with_secrets."""
+        return LOGIN_SECRETS[WRITE_LOGIN]
 
     async def test_every_action_is_off_even_for_the_write_login(self) -> None:
         client, upstream = await self.logged_in(WRITE_LOGIN, self.write_secret())

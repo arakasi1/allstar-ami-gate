@@ -50,6 +50,9 @@ GENERAL_KEYS = {
     "local_nodes", "club", "outside",
 }
 LOGIN_KEYS = {"secret", "permit", "mode"}
+# Every secret in gate.conf.example starts with this. The example is public,
+# so a gate left on one has a password anyone can read.
+PLACEHOLDER_SECRET = "CHANGE-ME"
 
 # app_rpt's ilink codes that take a target node, and the config section that
 # enables each. With a target, a code missing here is refused whatever the
@@ -191,6 +194,12 @@ def _refuse_comments_after_secrets(parsed: configparser.ConfigParser, raw: confi
                 )
 
 
+def _refuse_placeholder(section: str, key: str, secret: str) -> None:
+    """Refuse a secret still set to the example's placeholder, without quoting it."""
+    if secret.strip().startswith(PLACEHOLDER_SECRET):
+        raise ConfigError(f"[{section}] {key} is still the example's placeholder")
+
+
 def load_config(path: str) -> Config:
     """Read and validate the config file, raising ConfigError on any problem."""
     # Asterisk's own .conf files take "; comment" after a value, so sysops will
@@ -207,6 +216,7 @@ def load_config(path: str) -> Config:
     for key in ("listen", "upstream_username", "upstream_secret"):
         if not general.get(key, "").strip():
             raise ConfigError(f"[general] {key} is missing")
+    _refuse_placeholder("general", "upstream_secret", general["upstream_secret"])
 
     local_nodes = _node_list("general", "local_nodes", general.get("local_nodes", ""))
     groups = {
@@ -314,6 +324,7 @@ def _load_login(section: str, name: str, values: configparser.SectionProxy) -> L
     secret = values.get("secret", "").strip()
     if not secret:
         raise ConfigError(f"[{section}] secret is missing")
+    _refuse_placeholder(section, "secret", secret)
     networks = []
     for item in _items(values.get("permit", "")):
         try:

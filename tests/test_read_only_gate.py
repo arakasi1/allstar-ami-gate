@@ -466,6 +466,32 @@ class ListenFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("None", out)
 
 
+class PlaceholderSecretTests(unittest.IsolatedAsyncioTestCase):
+    """The example's CHANGE-ME secrets are public; a gate must not run on one."""
+
+    async def assert_placeholder_refused(self, text: str, where: str) -> None:
+        code, out = await run_gate_to_exit(text)
+        self.assertEqual(code, 2, out)
+        self.assertIn(f"config error: {where} is still the example's placeholder", out)
+        self.assertNotIn("CHANGE-ME", out)
+
+    async def test_a_placeholder_login_secret_exits_2(self) -> None:
+        text = default_config(5038).replace(f"secret = {WRITER_SECRET}", "secret = CHANGE-ME-writer-secret")
+        await self.assert_placeholder_refused(text, "[login:writer] secret")
+
+    async def test_a_placeholder_upstream_secret_exits_2(self) -> None:
+        text = default_config(5038).replace(UPSTREAM_SECRET, "CHANGE-ME-upstream-secret")
+        await self.assert_placeholder_refused(text, "[general] upstream_secret")
+
+
+class SecretContainingPlaceholderTests(GateTestCase):
+    def make_config(self, upstream_port: int) -> str:
+        return default_config(upstream_port).replace(f"secret = {VIEWER_SECRET}", "secret = not-CHANGE-ME")
+
+    async def test_only_a_secret_that_starts_with_the_placeholder_is_refused(self) -> None:
+        await self.logged_in("viewer", "not-CHANGE-ME")
+
+
 class InlineCommentTests(GateTestCase):
     def make_config(self, upstream_port: int) -> str:
         # Asterisk-style "; note" after a value is a comment; a ";" with no

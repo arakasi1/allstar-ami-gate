@@ -121,7 +121,9 @@ a secret could itself contain ` ;` and would otherwise be cut short without a wo
 table, including ilink to any node, and the gate can't check a target hidden in the digits.
 Turning `[dtmf]` on trusts every write login with every function the node has.
 
-Replace every `CHANGE-ME` secret before starting the gate. The gate doesn't check for them.
+Replace every `CHANGE-ME` secret before starting the gate. The example is public, so the gate
+refuses any secret that still starts with `CHANGE-ME`: it exits 2 at start, and a reload keeps
+the old config. The error names the setting, never the secret.
 
 ## Move Asterisk's AMI to loopback
 

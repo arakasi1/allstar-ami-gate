@@ -5,6 +5,10 @@
 ; (RptStatus, RptLocalNodes, Ping, Events), and every command is refused.
 ; Turn on only the sections your dashboards need.
 ;
+; Replace every CHANGE-ME secret with a long random one. This file is public,
+; so the gate refuses any secret that still starts with CHANGE-ME: it won't
+; start, and a reload keeps the old config.
+;
 ; Format: "name = value", one per line. Put every comment on a line of its
 ; own. The gate refuses a "; comment" after a secret, because a secret could
 ; itself contain " ;".
