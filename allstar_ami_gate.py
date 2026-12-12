@@ -406,9 +406,11 @@ def _targets(section: str, value: str, exclude: str, groups: dict[str, frozenset
             raise ConfigError(f"[{section}] exclude can't be 'any'; list what to exclude")
         found = _target_item(section, "exclude", item, groups, "'club', 'outside' or a node number")
         # A zero-padded or oversized number would match nothing on the wire and
-        # exclude nothing without a word, so only ASL's own form is taken.
-        if item.lower() not in groups and not ANY_TARGET.fullmatch(item):
-            raise ConfigError(f"[{section}] exclude: {item!r} is not a node number as ASL writes it")
+        # exclude nothing without a word, so only ASL's own form is taken, from
+        # a group named here as well as from a number written here.
+        for node in sorted(found):
+            if not ANY_TARGET.fullmatch(node):
+                raise ConfigError(f"[{section}] exclude: {node!r} is not a node number as ASL writes it")
         excluded |= found
     return Targets(nodes=frozenset(nodes), any_node=any_node, exclude=frozenset(excluded))
 

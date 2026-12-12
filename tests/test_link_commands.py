@@ -735,6 +735,11 @@ class LinkConfigTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(node=node):
                 await self.assert_bad(link_config(5038, ("connect",), targets="any", exclude=node), "exclude", node)
 
+    async def test_a_zero_padded_node_in_a_group_named_by_exclude_exits_non_zero(self) -> None:
+        # Excluding "01998" would leave the real 1998 linkable without a word.
+        text = link_config(5038, ("connect",), targets="any", exclude="club").replace("club = 1998, 1996", "club = 01998, 1996")
+        await self.assert_bad(text, "exclude", "01998")
+
 
 if __name__ == "__main__":
     unittest.main()
