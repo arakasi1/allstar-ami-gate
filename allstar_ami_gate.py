@@ -1029,10 +1029,17 @@ class StatsPublisher:
 
 @dataclass
 class Session:
-    """A logged-in client, as a reload needs to see it."""
+    """One dashboard connection, from accept to close, as shutdown and a reload need to see it."""
 
-    login: Login
-    source: IpAddress
+    writer: asyncio.StreamWriter
+    task: asyncio.Task | None
+    source: IpAddress | None = None
+    # Set only once the login is accepted; until then a reload has nothing to recheck.
+    login: Login | None = None
+    upstream: Upstream | None = None
+    relay: asyncio.Task | None = None
+    # Set by a reload that ends the session; whatever the dashboard had already sent is then dropped.
+    revoked: bool = False
 
 
 class Gate:
@@ -1044,7 +1051,6 @@ class Gate:
         self.config = config
         # A reload can't rebind the server, so it keeps these from the start.
         self.listening_on = (config.listen, config.port)
-        self.writers: set[asyncio.StreamWriter] = set()
         self.sessions: dict[asyncio.StreamWriter, Session] = {}
         self.stats_task: asyncio.Task | None = None
 
@@ -1102,27 +1108,31 @@ class Gate:
         self.update_stats(old)
         # Revoked sessions are closed now, not at their next action: a client
         # that only listens for events may never send one.
-        for writer, session in list(self.sessions.items()):
+        for session in list(self.sessions.values()):
+            # Not logged in yet: one reloaded mid-login is rechecked after Upstream.open.
+            # Revoked: it stays here until its task ends, and must not be closed twice.
+            if session.revoked or session.login is None or session.source is None:
+                continue
             current, ended = self.recheck(session.login, session.source)
             if ended:
                 log.warning(
                     f"closed: login={quote_for_log(session.login.name)} source={session.source}"
                     f" reason={quote_for_log(ended)}"
                 )
-                del self.sessions[writer]
+                session.revoked = True
                 # The session's read then sees EOF and its cleanup closes the upstream.
-                writer.close()
+                session.writer.close()
             else:
                 session.login = current
         log.info(f"reloaded: {path}")
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """Run one client session until either side closes."""
-        self.writers.add(writer)
+        session = Session(writer, asyncio.current_task())
+        self.sessions[writer] = session
         upstream: Upstream | None = None
-        relay: asyncio.Task | None = None
         try:
-            source = source_address(writer)
+            source = session.source = source_address(writer)
             writer.write(GREETING)
             login: Login | None = None
             loop = asyncio.get_running_loop()
@@ -1172,6 +1182,7 @@ class Gate:
                             return
                         try:
                             upstream = await Upstream.open(self.config, message.get("events"))
+                            session.upstream = upstream
                         except UpstreamError as exc:
                             log.error(
                                 f"login failed: login={quote_for_log(login.name)} source={source}"
@@ -1188,10 +1199,10 @@ class Gate:
                             )
                             await send_reply(writer, "Error", action_id, "Authentication failed")
                             return
-                        self.sessions[writer] = Session(login, source)
+                        session.login = login
                         log.info(f"login accepted: login={quote_for_log(login.name)} source={source} mode={login.mode}")
                         await send_reply(writer, "Success", action_id, "Authentication accepted")
-                        relay = asyncio.create_task(self.relay(upstream, writer))
+                        session.relay = asyncio.create_task(self.relay(upstream, writer))
                     elif action == "logoff":
                         await send_reply(writer, "Goodbye", action_id, "Thanks for all the fish.")
                         return
@@ -1203,8 +1214,7 @@ class Gate:
 
                 # A reload keeps this current (a changed mode applies) or ends the
                 # session; then anything the client had already sent is dropped.
-                session = self.sessions.get(writer)
-                if session is None:
+                if session.revoked or session.login is None:
                     return
                 login = session.login
                 if action == "login":
@@ -1236,12 +1246,11 @@ class Gate:
         except (ConnectionError, OSError):
             pass
         finally:
-            if relay:
-                relay.cancel()
-            if upstream:
-                upstream.close()
+            if session.relay:
+                session.relay.cancel()
+            if session.upstream:
+                session.upstream.close()
             writer.close()
-            self.writers.discard(writer)
             self.sessions.pop(writer, None)
 
     def recheck(self, login: Login, source: IpAddress) -> tuple[Login, str | None]:
@@ -1324,8 +1333,8 @@ class Gate:
 
     def close_all(self) -> None:
         """Close every client connection, for shutdown."""
-        for writer in list(self.writers):
-            writer.close()
+        for session in list(self.sessions.values()):
+            session.writer.close()
 
     async def stop_stats(self) -> None:
         """Stop the stats publisher, if running, and close its session, for shutdown."""
