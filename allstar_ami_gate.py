@@ -324,6 +324,25 @@ def _parse_ini(text: str, path: str, inline_comments: bool) -> configparser.Conf
     return parser
 
 
+def _refuse_multiline_values(parser: configparser.ConfigParser) -> None:
+    """Refuse any value that runs over more than one line, quoting none of it.
+
+    configparser joins an indented line onto the setting above it. Such a line
+    is often a secret wrapped or pasted in the wrong place, and a later error
+    that quotes the value (or a bind error on `listen`) would put it in the journal.
+    """
+    # Raw values, before any strip: "permit =" with the address on the next line
+    # starts with a newline. DEFAULT first, so a value it lends every section is
+    # reported once, under its own name.
+    for section in (parser.default_section, *parser.sections()):
+        for key, value in parser.items(section, raw=True):
+            if "\n" not in value:
+                continue
+            if not _quotable(parser, key):
+                raise ConfigError(f"[{section}] {NOT_NAME_VALUE}")
+            raise ConfigError(f"[{section}] {key} runs over more than one line; put it on one line")
+
+
 def _refuse_comments_after_secrets(parsed: configparser.ConfigParser, raw: configparser.ConfigParser) -> None:
     """Refuse a secret that a " ; comment" would cut short.
 
@@ -342,8 +361,8 @@ def _refuse_comments_after_secrets(parsed: configparser.ConfigParser, raw: confi
 def _refuse_control_characters(section: str, key: str, value: str) -> None:
     """Refuse a username or secret with a control character, without quoting it.
 
-    An indented line after a setting continues its value, so a wrapped line
-    would otherwise put a newline in the gate's own login to Asterisk.
+    A value over two lines is refused before this; an escape, DEL or C1
+    character on one line would otherwise reach the gate's own login to Asterisk.
     """
     # Category Cc: C0 (newline included), DEL and C1.
     if any(unicodedata.category(ch) == "Cc" for ch in value):
@@ -362,6 +381,7 @@ def load_config(path: str) -> Config:
     # too; configparser only treats it as a comment when whitespace precedes it.
     text = _read_config_file(path)
     parser = _parse_ini(text, path, inline_comments=True)
+    _refuse_multiline_values(parser)
     _refuse_comments_after_secrets(parser, _parse_ini(text, path, inline_comments=False))
 
     if not parser.has_section("general"):
