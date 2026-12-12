@@ -98,6 +98,10 @@ RX_AUDIO_STATS_COMMANDS = frozenset({"radio tune menu-support Y", "susb tune men
 # would let a look-alike node number pass the check.
 NODE_NUMBER = re.compile(r"[0-9]+")
 LINK_COMMAND = re.compile(r"rpt cmd ([0-9]+) ilink ([0-9]+) ([0-9]+)")
+# What `targets = any` admits: a node number as ASL assigns them (no leading
+# zero, at most seven digits, which covers EchoLink's 3xxxxxx), so "any" can't
+# carry an oversized or zero-padded look-alike of an excluded node.
+ANY_TARGET = re.compile(r"[1-9][0-9]{0,6}")
 DISCONNECT_ALL_COMMAND = re.compile(r"rpt cmd ([0-9]+) ilink 6")
 # DTMF reaches the node's whole function table, ilink with any node included,
 # so the section has no targets to check: turning it on trusts the write logins.
@@ -163,6 +167,28 @@ class Login:
 
 
 @dataclass(frozen=True)
+class Targets:
+    """A link section's targets: listed nodes, or any node, less the excluded ones."""
+
+    nodes: frozenset[str] = frozenset()
+    any_node: bool = False
+    exclude: frozenset[str] = frozenset()
+
+    @property
+    def empty(self) -> bool:
+        """True if no node at all may be named: no listed node and no `any`."""
+        return not (self.nodes or self.any_node)
+
+    def refusal(self, section: str, target: str) -> str | None:
+        """Why `target` may not be named in `section`, or None if it may."""
+        if target in self.exclude:
+            return f"{target} is excluded from {section} targets"
+        if target in self.nodes or (self.any_node and ANY_TARGET.fullmatch(target)):
+            return None
+        return f"{target} is not in {section} targets"
+
+
+@dataclass(frozen=True)
 class Config:
     """The parsed, validated gate config."""
 
@@ -176,9 +202,9 @@ class Config:
     local_nodes: frozenset[str] = frozenset()
     # Every action section that is on, link and switch sections alike.
     enabled: frozenset[str] = frozenset()
-    # Exactly the enabled link sections appear here, each with its expanded
-    # targets, so a link section in `enabled` always has an entry.
-    link_targets: dict[str, frozenset[str]] = field(default_factory=dict)
+    # Exactly the enabled link sections appear here, each with its Targets
+    # (listed nodes, any, exclude), so a link section in `enabled` always has an entry.
+    link_targets: dict[str, Targets] = field(default_factory=dict)
     # None when [node_stats] is off.
     node_stats: NodeStats | None = None
 
@@ -281,7 +307,7 @@ def load_config(path: str) -> Config:
     }
 
     logins: dict[str, Login] = {}
-    link_targets: dict[str, frozenset[str]] = {}
+    link_targets: dict[str, Targets] = {}
     enabled: set[str] = set()
     node_stats: NodeStats | None = None
     for section in parser.sections():
@@ -292,10 +318,10 @@ def load_config(path: str) -> Config:
             node_stats = _load_node_stats(values, local_nodes)
             continue
         if section in LINK_SECTIONS:
-            _check_keys(section, values, {"enabled", "targets"})
-            targets = _targets(section, values.get("targets", ""), groups)
+            _check_keys(section, values, {"enabled", "targets", "exclude"})
+            targets = _targets(section, values.get("targets", ""), values.get("exclude", ""), groups)
             if _enabled(section, values):
-                if not targets:
+                if targets.empty:
                     raise ConfigError(f"[{section}] is enabled but targets is missing")
                 if not local_nodes:
                     raise ConfigError(f"[{section}] is enabled but [general] local_nodes is missing")
@@ -360,23 +386,43 @@ def _node_list(section: str, key: str, value: str) -> frozenset[str]:
     return frozenset(nodes)
 
 
-def _targets(section: str, value: str, groups: dict[str, frozenset[str]]) -> frozenset[str]:
-    """Expand a section's `targets`: `club`, `outside` and node numbers, in any mix.
+def _targets(section: str, value: str, exclude: str, groups: dict[str, frozenset[str]]) -> Targets:
+    """Expand a section's `targets` and `exclude`.
 
-    `groups` maps each group name to its [general] node list.
+    `targets` takes `any`, `club`, `outside` and node numbers, in any mix;
+    `exclude` the same but `any`. `groups` maps each group name to its
+    [general] node list.
     """
-    targets: set[str] = set()
+    nodes: set[str] = set()
+    any_node = False
     for item in _items(value):
-        group = item.lower()
-        if group in groups:
-            if not groups[group]:
-                raise ConfigError(f"[{section}] targets names {group}, but [general] {group} is missing")
-            targets |= groups[group]
-        elif NODE_NUMBER.fullmatch(item):
-            targets.add(item)
+        if item.lower() == "any":
+            any_node = True
         else:
-            raise ConfigError(f"[{section}] targets: {item!r} is not 'club', 'outside' or a node number")
-    return frozenset(targets)
+            nodes |= _target_item(section, "targets", item, groups, "'any', 'club', 'outside' or a node number")
+    excluded: set[str] = set()
+    for item in _items(exclude):
+        if item.lower() == "any":
+            raise ConfigError(f"[{section}] exclude can't be 'any'; list what to exclude")
+        found = _target_item(section, "exclude", item, groups, "'club', 'outside' or a node number")
+        # A zero-padded or oversized number would match nothing on the wire and
+        # exclude nothing without a word, so only ASL's own form is taken.
+        if item.lower() not in groups and not ANY_TARGET.fullmatch(item):
+            raise ConfigError(f"[{section}] exclude: {item!r} is not a node number as ASL writes it")
+        excluded |= found
+    return Targets(nodes=frozenset(nodes), any_node=any_node, exclude=frozenset(excluded))
+
+
+def _target_item(section: str, key: str, item: str, groups: dict[str, frozenset[str]], choices: str) -> frozenset[str]:
+    """One item of a target list: a group's nodes, or one node number."""
+    group = item.lower()
+    if group in groups:
+        if not groups[group]:
+            raise ConfigError(f"[{section}] {key} names {group}, but [general] {group} is missing")
+        return groups[group]
+    if NODE_NUMBER.fullmatch(item):
+        return frozenset({item})
+    raise ConfigError(f"[{section}] {key}: {item!r} is not {choices}")
 
 
 def _load_node_stats(values: configparser.SectionProxy, local_nodes: frozenset[str]) -> NodeStats | None:
@@ -491,8 +537,8 @@ def judge_command(config: Config, login: Login, command: str | None) -> Verdict:
         return Verdict(None, f"{section} is not enabled")
     if local not in config.local_nodes:
         return Verdict(None, f"{local} is not a local node")
-    if target is not None and target not in config.link_targets[section]:
-        return Verdict(None, f"{target} is not in {section} targets")
+    if target is not None and (reason := config.link_targets[section].refusal(section, target)):
+        return Verdict(None, reason)
     return Verdict(text, section)
 
 

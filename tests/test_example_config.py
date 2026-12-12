@@ -80,7 +80,7 @@ class ExampleConfigFileTests(unittest.IsolatedAsyncioTestCase):
         parser = configparser.ConfigParser(interpolation=None)
         parser.read_string(EXAMPLE.read_text())
         for section in LINK_SECTIONS:
-            self.assertEqual(set(parser[section]), {"enabled", "targets"}, section)
+            self.assertEqual(set(parser[section]), {"enabled", "targets", "exclude"}, section)
         for section in SWITCH_SECTIONS:
             self.assertEqual(set(parser[section]), {"enabled"}, section)
         self.assertEqual(set(parser["general"]), GENERAL_KEYS)

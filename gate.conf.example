@@ -95,6 +95,17 @@ mode = write
 ; "club", "outside" and node numbers in any mix, separated by commas or
 ; spaces (example: targets = club, outside, 1996). A command naming any other
 ; node is refused. An enabled link section needs targets and local_nodes.
+;
+; "targets = any" admits any node number (no leading zero, at most seven
+; digits), for a node that other nodes ask to link out to other nets, such
+; as a hub node. Pair it with "exclude".
+;
+; "exclude" takes "club", "outside" and node numbers, like targets, and wins
+; over targets: a node it names is always refused (example: targets = any,
+; exclude = club). Leave it empty to exclude nothing. The gate can't see who
+; dialed a link, so with "any" in [disconnect] a write login can drop any
+; link not excluded, a listener's or an app user's included; exclude what
+; must never be dropped. [disconnect_all] ignores exclude: it drops every link.
 
 ; Connect: link a local node to a target in transceive mode, so audio passes
 ; both ways (rpt cmd <node> ilink 3 <target>). Turn it on so a dashboard can
@@ -102,12 +113,14 @@ mode = write
 [connect]
 enabled = no
 targets =
+exclude =
 
 ; Connect permanently: as connect, but the node redials the link if it drops
 ; (ilink 13). Turn it on for a dashboard that sets up standing links.
 [connect_permanent]
 enabled = no
 targets =
+exclude =
 
 ; Monitor: link to a target receive-only, so the node hears the target but
 ; doesn't transmit to it (ilink 2). Turn it on to let a dashboard listen in on
@@ -115,11 +128,13 @@ targets =
 [monitor]
 enabled = no
 targets =
+exclude =
 
 ; Monitor permanently: as monitor, redialed if it drops (ilink 12).
 [monitor_permanent]
 enabled = no
 targets =
+exclude =
 
 ; Local monitor: link to a target receive-only, heard on this node's own
 ; transmitter but not passed on to its other links (ilink 8, and ilink 18 for
@@ -127,6 +142,7 @@ targets =
 [local_monitor]
 enabled = no
 targets =
+exclude =
 
 ; Disconnect: drop the link to one target (ilink 1, and ilink 11 for a
 ; permanent link; this one section covers both). Its targets are the links a
@@ -135,6 +151,7 @@ targets =
 [disconnect]
 enabled = no
 targets =
+exclude =
 
 ; Disconnect all: drop every link the node has at once (rpt cmd <node>
 ; ilink 6). It takes no targets. Turn it on only if a dashboard needs a

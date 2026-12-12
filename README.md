@@ -39,7 +39,7 @@ replies and events come back unchanged.
 | `Command: core show uptime` and `core show uptime seconds` | `[uptime]` is on (any login) |
 | `Command: core show version`, `rpt stats <node>`, `rpt lstats <node>` | `[status]` is on (any login) |
 | `Command: radio tune menu-support Y`, `susb tune menu-support Y` (RX audio levels) | `[rx_audio_stats]` is on (any login) |
-| `Command: rpt cmd <node> ilink <code> <target>`, codes 3, 13, 2, 12, 8, 18, 1, 11 | write login, that code's section is on, `<target>` is in its `targets` |
+| `Command: rpt cmd <node> ilink <code> <target>`, codes 3, 13, 2, 12, 8, 18, 1, 11 | write login, that code's section is on, `<target>` is in its `targets` and not in its `exclude` |
 | `Command: rpt cmd <node> ilink 6` (disconnect all) | write login, `[disconnect_all]` is on |
 | `Command: rpt fun <node> <digits>` (DTMF: 0–9 `*` `#` A–D, at most 32) | write login, `[dtmf]` is on |
 | anything else: other actions, other CLI commands | never |
@@ -154,12 +154,21 @@ In short:
 - One section per action: `connect`, `connect_permanent`, `monitor`, `monitor_permanent`,
   `local_monitor`, `disconnect`, `disconnect_all`, `dtmf`, `uptime`, `status`,
   `rx_audio_stats`. Each has `enabled` (`yes` or `no`). The link sections also take `targets`:
-  `club`, `outside` and node numbers, in any mix.
+  `any`, `club`, `outside` and node numbers, in any mix; and `exclude`, the same but `any`,
+  which wins over `targets`.
 - `[node_stats]`: `enabled`, `interval` (seconds, at least 30; 300 if unset) and `temp_unit`
   (`F` or `C`; `F` if unset). See [Node stats](#node-stats).
 
 Put every comment on a line of its own. The gate refuses a `; comment` after a secret, because
 a secret could itself contain ` ;` and would otherwise be cut short without a word.
+
+**`targets = any`** admits any node number: no leading zero, at most seven digits. It is for a
+node that other nodes ask to link out to other nets, such as a hub node. Pair it with `exclude`
+for the nodes it must never touch (`targets = any`, `exclude = club`). The gate checks only the
+number, never who dialed a link: with `any` in `[disconnect]`, a write login can drop any link
+that isn't excluded, a listener's or an app user's included. `exclude` doesn't reach
+`[disconnect_all]` (`ilink 6`), which drops every link, excluded or not. Anything finer, such as
+"drop only links this node dialed", is for the program that sends the command.
 
 **DTMF is the exception to the target checks.** `rpt fun` reaches the node's whole function
 table, including ilink to any node, and the gate can't check a target hidden in the digits.

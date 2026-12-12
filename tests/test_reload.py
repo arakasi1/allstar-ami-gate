@@ -255,3 +255,17 @@ class ListenAndUpstreamReloadTests(ReloadTestCase):
         self.assertEqual(header(reply, "message"), "Asterisk is not available", reply)
         out = await self.stop_gate()
         self.assertNotIn("another-upstream-S3cret", out)
+
+
+class AnyTargetReloadTests(ReloadTestCase):
+    async def test_an_exclude_added_on_reload_applies_to_the_open_session(self) -> None:
+        await self.gate.reload(link_config(self.fake.port, ("connect",), targets="any"))
+        client, upstream = await self.logged_in("writer", WRITER_SECRET)
+        self.assert_forwarded(await self.send_command(client, upstream), upstream)
+        upstream.received.clear()
+
+        await self.gate.reload(link_config(self.fake.port, ("connect",), targets="any", exclude="club"))
+
+        reply = await self.send_command(client, upstream)
+        self.assert_not_forwarded(reply, upstream)
+        self.assertIn("1998 is excluded from connect targets", header(reply, "message") or "")

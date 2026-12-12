@@ -26,14 +26,21 @@ LINK_SECTIONS = ("connect", "connect_permanent", "monitor", "monitor_permanent",
 SWITCH_SECTIONS = ("disconnect_all", "dtmf", "uptime", "status", "rx_audio_stats")
 
 
-def link_config(upstream_port: int, enabled: tuple[str, ...] = (), targets: str = "club, 1997") -> str:
-    """The default config plus local node 1999, club and outside lists, and every action section."""
+def link_config(
+    upstream_port: int, enabled: tuple[str, ...] = (), targets: str = "club, 1997", exclude: str | None = None
+) -> str:
+    """The default config plus local node 1999, club and outside lists, and every action section.
+
+    With `exclude`, every link section also gets that `exclude` line.
+    """
     text = default_config(upstream_port).replace(
         "[login:viewer]", "local_nodes = 1999\nclub = 1998, 1996\noutside = 1995\n\n[login:viewer]"
     )
     for section in LINK_SECTIONS:
         on = "yes" if section in enabled else "no"
         text += f"\n[{section}]\nenabled = {on}\ntargets = {targets}\n"
+        if exclude is not None:
+            text += f"exclude = {exclude}\n"
     for section in SWITCH_SECTIONS:
         on = "yes" if section in enabled else "no"
         text += f"\n[{section}]\nenabled = {on}\n"
@@ -538,6 +545,74 @@ class RefusalOutputTests(LinkTestCase):
         self.assertEqual(out.count("Command not permitted by the gate"), 1, out)
 
 
+class AnyTargetTests(LinkTestCase):
+    """`targets = any` with `exclude = club`: any node but the club's, for connect and disconnect."""
+
+    def make_config(self, upstream_port: int) -> str:
+        return link_config(upstream_port, ("connect", "disconnect"), targets="any", exclude="club")
+
+    async def test_any_node_number_connects(self) -> None:
+        for target in ("1995", "1997", "2000", "1", "9999999"):
+            with self.subTest(target=target):
+                await self.assert_passed(f"rpt cmd 1999 ilink 3 {target}", f"rpt cmd 1999 ilink 3 {target}")
+
+    async def test_any_node_number_disconnects_with_either_code(self) -> None:
+        for code in ("1", "11"):
+            with self.subTest(code=code):
+                await self.assert_passed(f"rpt cmd 1999 ilink {code} 1995", f"rpt cmd 1999 ilink {code} 1995")
+
+    async def test_an_excluded_node_is_refused_and_never_reaches_asterisk(self) -> None:
+        for text in ("rpt cmd 1999 ilink 3 1998", "rpt cmd 1999 ilink 1 1996", "rpt cmd 1999 ilink 11 1998"):
+            with self.subTest(text=text):
+                reply = await self.assert_command_refused(text)
+                self.assertIn("is excluded from", header(reply, "message") or "")
+
+    async def test_an_excluded_node_is_logged_with_its_reason(self) -> None:
+        await self.assert_command_refused("rpt cmd 1999 ilink 3 1998")
+        out = await self.stop_gate()
+        self.assertIn('command="rpt cmd 1999 ilink 3 1998" reason="1998 is excluded from connect targets"', out)
+
+    async def test_any_takes_only_plain_node_numbers_of_at_most_seven_digits(self) -> None:
+        for target in ("12345678", "01995", "0", "\uff11\uff19\uff19\uff15"):
+            with self.subTest(target=target):
+                await self.assert_command_refused(f"rpt cmd 1999 ilink 3 {target}")
+
+    async def test_any_still_needs_a_local_node(self) -> None:
+        reply = await self.assert_command_refused("rpt cmd 1998 ilink 3 1995")
+        self.assertIn("not a local node", header(reply, "message") or "")
+
+    async def test_any_does_not_open_sections_that_are_off(self) -> None:
+        for text in ("rpt cmd 1999 ilink 13 1995", "rpt cmd 1999 ilink 2 1995", "rpt cmd 1999 ilink 6"):
+            with self.subTest(text=text):
+                await self.assert_command_refused(text)
+
+    async def test_read_login_is_refused_under_any(self) -> None:
+        reply = await self.assert_command_refused("rpt cmd 1999 ilink 3 1995", "viewer", VIEWER_SECRET)
+        self.assertIn("read-only", header(reply, "message") or "")
+
+
+class ExcludeFromListedTargetsTests(LinkTestCase):
+    """`exclude` subtracts from explicit targets and groups too."""
+
+    def make_config(self, upstream_port: int) -> str:
+        return link_config(upstream_port, ("connect",), targets="club, outside, 1997", exclude="1998, 1997")
+
+    async def test_listed_nodes_not_excluded_pass(self) -> None:
+        for target in ("1996", "1995"):
+            with self.subTest(target=target):
+                await self.assert_passed(f"rpt cmd 1999 ilink 3 {target}", f"rpt cmd 1999 ilink 3 {target}")
+
+    async def test_excluded_nodes_are_refused(self) -> None:
+        for target in ("1998", "1997"):
+            with self.subTest(target=target):
+                reply = await self.assert_command_refused(f"rpt cmd 1999 ilink 3 {target}")
+                self.assertIn(f"{target} is excluded from connect targets", header(reply, "message") or "")
+
+    async def test_a_node_on_no_list_is_still_refused_as_not_a_target(self) -> None:
+        reply = await self.assert_command_refused("rpt cmd 1999 ilink 3 2000")
+        self.assertIn("2000 is not in connect targets", header(reply, "message") or "")
+
+
 class LinkConfigTests(unittest.IsolatedAsyncioTestCase):
     """Start-up errors in the action sections. Each config is the good one, broken once."""
 
@@ -614,6 +689,51 @@ class LinkConfigTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_setting_in_an_action_section_exits_non_zero(self) -> None:
         await self.assert_bad(self.good().replace("enabled = yes", "enabled = yes\ntarget = 1998", 1), "target")
+
+    async def test_any_alone_counts_as_targets(self) -> None:
+        gate = GateProcess(link_config(5038, ("connect",), targets="any"))
+        await gate.start()
+        await gate.stop()
+
+    async def test_exclude_naming_a_missing_group_exits_non_zero(self) -> None:
+        text = link_config(5038, ("connect",), targets="any", exclude="outside").replace("outside = 1995\n", "")
+        await self.assert_bad(text, "[connect]", "exclude", "outside")
+
+    async def test_exclude_any_exits_non_zero(self) -> None:
+        await self.assert_bad(link_config(5038, ("connect",), targets="any", exclude="any"), "[connect]", "exclude")
+
+    async def test_bad_word_in_exclude_exits_non_zero(self) -> None:
+        await self.assert_bad(link_config(5038, ("connect",), targets="any", exclude="nobody"), "exclude", "nobody")
+
+    async def test_exclude_in_a_section_that_is_off_is_still_checked(self) -> None:
+        text = link_config(5038, ("connect",), targets="any")
+        text = text.replace("[monitor]\nenabled = no\ntargets = any\n", "[monitor]\nenabled = no\ntargets = any\nexclude = 19x8\n")
+        await self.assert_bad(text, "[monitor]", "exclude")
+
+    async def test_a_bad_target_beside_any_in_a_section_that_is_off_is_still_checked(self) -> None:
+        text = link_config(5038, ("connect",), targets="any")
+        text = text.replace("[monitor]\nenabled = no\ntargets = any\n", "[monitor]\nenabled = no\ntargets = any, everyone\n")
+        await self.assert_bad(text, "[monitor]", "everyone")
+
+    async def test_exclude_in_a_switch_section_exits_non_zero(self) -> None:
+        text = self.good().replace("[dtmf]\nenabled = no\n", "[dtmf]\nenabled = no\nexclude = club\n")
+        await self.assert_bad(text, "[dtmf]", "exclude")
+
+    async def test_unknown_target_word_names_any_among_the_choices(self) -> None:
+        await self.assert_bad(self.good().replace("targets = club, 1997", "targets = everyone", 1), "'any'")
+
+    async def test_any_is_matched_without_regard_to_case(self) -> None:
+        gate = GateProcess(link_config(5038, ("connect",), targets="ANY"))
+        await gate.start()
+        await gate.stop()
+
+    async def test_exclude_any_says_any_is_not_allowed_there(self) -> None:
+        await self.assert_bad(link_config(5038, ("connect",), targets="any", exclude="Any"), "[connect] exclude can't be 'any'")
+
+    async def test_a_zero_padded_or_oversized_exclude_exits_non_zero(self) -> None:
+        for node in ("01998", "12345678"):
+            with self.subTest(node=node):
+                await self.assert_bad(link_config(5038, ("connect",), targets="any", exclude=node), "exclude", node)
 
 
 if __name__ == "__main__":
