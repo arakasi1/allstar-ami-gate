@@ -1,5 +1,6 @@
-"""Limiting connections: a source no permit covers is closed before the greeting, at most 50
-connections may wait to log in, and refused connections are summarised in the log."""
+"""Limiting connections: a source no permit covers is closed before the greeting, at most 5
+connections from one source and 50 in all may wait to log in, and refused connections are
+summarised in the log."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from tests.harness import (
     TIMEOUT,
     VIEWER_SECRET,
     WRITER_SECRET,
+    AmiClient,
     FakeSystem,
     GateTestCase,
     default_config,
@@ -22,6 +24,8 @@ from tests.harness import (
 
 # Asterisk's own authlimit default.
 MAX_WAITING = 50
+MAX_PER_SOURCE = 5
+PER_SOURCE_REASON = "too many connections from this source waiting to log in"
 SUMMARY = "connections refused in the last"
 
 
@@ -136,27 +140,93 @@ class SourceCheckTests(ConnectionLimitTestCase):
         self.assert_quiet(out)
 
 
+@unittest.skipUnless(second_loopback_works(), "needs 127.0.0.2 on loopback")
 class WaitingLimitTests(ConnectionLimitTestCase):
-    async def test_with_50_waiting_a_51st_gets_eof_and_a_dashboard_that_logs_in_still_works(self) -> None:
+    async def test_with_50_waiting_from_10_sources_a_51st_gets_eof_and_a_dashboard_that_logs_in_still_works(
+        self,
+    ) -> None:
+        # Linux routes all of 127.0.0.0/8 to lo; the writer's 127.0.0.0/8 permits every one of them.
         # Each has its greeting, so the gate has counted it.
-        waiting = [await self.client() for _ in range(MAX_WAITING)]
-        self.assertEqual(await self.first_bytes(await self.raw()), b"")
+        waiting = [
+            await self.client(source=f"127.0.0.{n}")
+            for n in range(1, MAX_WAITING // MAX_PER_SOURCE + 1)
+            for _ in range(MAX_PER_SOURCE)
+        ]
+        self.assertEqual(len(waiting), MAX_WAITING)
+        self.assertTrue(all(client.banner.startswith("Asterisk Call Manager/") for client in waiting))
+        self.assertEqual(await self.first_bytes(await self.raw("127.0.0.11")), b"")
 
+        # waiting[0] is from 127.0.0.1, which the viewer permits.
         reply = await waiting[0].login()
         self.assertEqual(header(reply, "response"), "Success", reply)
         upstream = await self.fake.wait_connection(0)
         await self.sync(waiting[0], upstream)
         # Logged in, it no longer waits, so there is room for one more.
-        newcomer = await self.client()
+        newcomer = await self.client(source="127.0.0.11")
         self.assertTrue(newcomer.banner.startswith("Asterisk Call Manager/"), newcomer.banner)
 
         out = await self.gate.wait_output(SUMMARY)
         self.assertIn(
-            'WARNING: connection refused: source=127.0.0.1 reason="too many connections waiting to log in"', out
+            'WARNING: connection refused: source=127.0.0.11 reason="too many connections waiting to log in"', out
         )
         self.assertIn(
-            'count=1 reasons="too many connections waiting to log in: 1" sources="127.0.0.1: 1"', out
+            'count=1 reasons="too many connections waiting to log in: 1" sources="127.0.0.11: 1"', out
         )
+        self.assert_quiet(await self.stop_gate())
+
+
+@unittest.skipUnless(second_loopback_works(), "needs 127.0.0.2 on loopback")
+class PerSourceLimitTests(ConnectionLimitTestCase):
+    """127.0.0.2 is permitted (the writer's 127.0.0.0/8), so its connections are greeted and wait."""
+
+    async def waiting_from(self, source: str) -> list[AmiClient]:
+        """MAX_PER_SOURCE greeted connections from `source`, none logged in."""
+        waiting = [await self.client(source=source) for _ in range(MAX_PER_SOURCE)]
+        self.assertTrue(all(client.banner.startswith("Asterisk Call Manager/") for client in waiting))
+        return waiting
+
+    async def test_with_5_waiting_from_a_source_a_6th_from_it_gets_eof_but_another_source_logs_in(self) -> None:
+        await self.waiting_from("127.0.0.2")
+        self.assertEqual(await self.first_bytes(await self.raw("127.0.0.2")), b"")
+        await self.logged_in()
+
+        out = await self.gate.wait_output(SUMMARY)
+        self.assertIn(f'WARNING: connection refused: source=127.0.0.2 reason="{PER_SOURCE_REASON}"', out)
+        self.assertIn(f'count=1 reasons="{PER_SOURCE_REASON}: 1" sources="127.0.0.2: 1"', out)
+        self.assert_quiet(await self.stop_gate())
+
+    async def test_once_one_of_the_5_logs_in_a_new_connection_from_that_source_is_greeted(self) -> None:
+        waiting = await self.waiting_from("127.0.0.2")
+        # Only the writer permits 127.0.0.2.
+        reply = await waiting[0].login("writer", WRITER_SECRET)
+        self.assertEqual(header(reply, "response"), "Success", reply)
+        await self.sync(waiting[0], await self.fake.wait_connection(0))
+
+        newcomer = await self.client(source="127.0.0.2")
+        self.assertTrue(newcomer.banner.startswith("Asterisk Call Manager/"), newcomer.banner)
+        self.assert_quiet(await self.stop_gate())
+
+    async def test_once_one_of_the_5_closes_a_new_connection_from_that_source_is_greeted(self) -> None:
+        waiting = await self.waiting_from("127.0.0.2")
+        await waiting[0].close()
+        # The gate notices the close in its own time, so try until it has.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + TIMEOUT
+        while not (greeting := await self.first_bytes(await self.raw("127.0.0.2"))) and loop.time() < deadline:
+            await asyncio.sleep(0.05)
+        self.assertTrue(greeting.startswith(b"Asterisk Call Manager/"), greeting)
+        self.assert_quiet(await self.stop_gate())
+
+    async def test_a_source_no_permit_covers_is_refused_as_such_even_with_5_waiting(self) -> None:
+        await self.waiting_from("127.0.0.2")
+        # Connections waiting to log in have no login to recheck, so the reload leaves them open.
+        out = await self.gate.reload(narrow_config(self.fake.port))
+        self.assertIn("INFO: reloaded:", out)
+
+        self.assertEqual(await self.first_bytes(await self.raw("127.0.0.2")), b"")
+        out = await self.gate.wait_output("connection refused:")
+        self.assertIn('WARNING: connection refused: source=127.0.0.2 reason="source not permitted"', out)
+        self.assertNotIn(PER_SOURCE_REASON, out)
         self.assert_quiet(await self.stop_gate())
 
 

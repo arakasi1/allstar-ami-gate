@@ -48,8 +48,12 @@ UPSTREAM_TIMEOUT = 8.0
 LOGIN_DEADLINE = 30.0
 MAX_MESSAGES_BEFORE_LOGIN = 5
 # At most this many connections may wait to log in at once (Asterisk's own
-# authlimit default), so even a permitted source can't use up the gate's sockets.
+# authlimit default), a backstop against many permitted sources at once.
 MAX_WAITING_FOR_LOGIN = 50
+# And at most this many from any one source, so a single permitted source can't
+# hold every place and keep other dashboards out, while one that opens a few
+# connections at once still gets them all.
+MAX_WAITING_PER_SOURCE = 5
 # Connections refused before the greeting are summarised once a period: the
 # first from each source is logged at once, the rest only counted, so a flood
 # can't drown out the lines that matter.
@@ -1478,8 +1482,11 @@ class Gate:
         if not any(login.permits(source) for login in self.config.logins.values()):
             return "source not permitted"
         # Not logged in yet, including one whose Login is still waiting on Asterisk.
-        waiting = sum(1 for session in self.sessions.values() if session.login is None)
-        if waiting >= MAX_WAITING_FOR_LOGIN:
+        # Counted from the sessions, so a place frees up whenever a session logs in or ends.
+        waiting = [session.source for session in self.sessions.values() if session.login is None]
+        if waiting.count(source) >= MAX_WAITING_PER_SOURCE:
+            return "too many connections from this source waiting to log in"
+        if len(waiting) >= MAX_WAITING_FOR_LOGIN:
             return "too many connections waiting to log in"
         return None
 
