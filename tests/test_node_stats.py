@@ -14,6 +14,7 @@ from tests.harness import (
     UPSTREAM_USER,
     WRITER_SECRET,
     AmiClient,
+    FakeAmi,
     FakeConnection,
     FakeSystem,
     GateTestCase,
@@ -506,6 +507,17 @@ class FailureTests(NodeStatsTestCase):
         refused = "WARNING: node stats: cannot publish: Asterisk refused the gate's upstream login"
         self.assertEqual(out.count(refused), 1, out)
         self.assertNotIn(UPSTREAM_SECRET, out)
+
+    async def test_an_overlong_banner_is_retried_until_asterisk_sends_a_good_one(self) -> None:
+        # Past the gate's 1,000,000-byte limit on a line from Asterisk, with no line end.
+        self.fake.banner = b"Asterisk Call Manager/" + b"x" * 1_100_000
+        await self.start()
+        await self.fake.wait_connection(1)
+        self.fake.banner = FakeAmi.BANNER
+        out = await self.gate.wait_output("node stats: publishing again")
+        self.assertEqual(self.fake.connections[-1].commands()[0].split()[:4], ["rpt", "set", "variable", "1999"])
+        self.assertEqual(out.count("node stats: cannot publish"), 1, out)
+        self.assertNotIn("unexpected error", out)
 
     async def test_an_error_from_asterisk_is_logged_once_and_the_session_kept(self) -> None:
         self.fake.command_error = "No such node"

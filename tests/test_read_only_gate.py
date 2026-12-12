@@ -151,6 +151,24 @@ class UpstreamDownTests(GateTestCase):
         self.assertNotIn(UPSTREAM_SECRET, out)
 
 
+class OverlongBannerTests(GateTestCase):
+    async def test_an_overlong_banner_fails_the_login_as_asterisk_not_available(self) -> None:
+        # Past the gate's 1,000,000-byte limit on a line from Asterisk, with no line end.
+        self.fake.banner = b"Asterisk Call Manager/" + b"x" * 1_100_000
+        client = await self.client()
+        reply = await client.login()
+        self.assertEqual(header(reply, "response"), "Error", reply)
+        self.assertEqual(header(reply, "message"), "Asterisk is not available", reply)
+        self.assertEqual(header(reply, "actionid"), "login-1", reply)
+        self.assertTrue(await client.closed())
+        # The gate keeps running: once Asterisk's banner is right again, a dashboard logs in.
+        self.fake.banner = FakeAmi.BANNER
+        await self.logged_in()
+        out = await self.stop_gate()
+        self.assertIn("login failed", out)
+        self.assertNotIn("Traceback", out)
+
+
 class PassThroughTests(GateTestCase):
     async def test_rpt_status_reaches_asterisk_and_the_reply_comes_back_unchanged(self) -> None:
         client, upstream = await self.logged_in()

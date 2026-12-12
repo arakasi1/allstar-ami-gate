@@ -7,6 +7,7 @@ only two things: what the client got back, and what reached the fake AMI.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import os
 import signal
@@ -121,6 +122,8 @@ class FakeAmi:
         self.accept_login = True
         # Clear to withhold the banner, as an Asterisk still starting may.
         self.send_banner = True
+        # What each new session is greeted with; a test may set another.
+        self.banner = self.BANNER
         # When set, every Command is answered with this error, as Asterisk 20 answers a failing CLI command.
         self.command_error: str | None = None
         # Clear to hold every Login reply until it is set again.
@@ -183,7 +186,7 @@ class FakeAmi:
         self.connections.append(conn)
         self.new_connection.set()
         if self.send_banner:
-            writer.write(self.BANNER)
+            writer.write(self.banner)
         buffer = b""
         try:
             while True:
@@ -500,6 +503,25 @@ class FakeSystem:
         self._dir.cleanup()
 
 
+# Every gate process the tests start, so any one a failed test left running is
+# killed when the run ends; a gate left behind keeps listening on its port.
+# Pids, not Process objects, so no finished process is kept from being collected.
+_SPAWNED: list[int] = []
+
+
+@atexit.register
+def _kill_leftover_gates() -> None:
+    for pid in _SPAWNED:
+        try:
+            # Only a child that is still running is killed: waitpid fails for one
+            # already reaped, whose pid another process may have since taken.
+            if os.waitpid(pid, os.WNOHANG) == (0, 0):
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+        except (ChildProcessError, ProcessLookupError):
+            pass
+
+
 async def spawn_gate(config_path: Path, system: FakeSystem | None = None) -> asyncio.subprocess.Process:
     """Start the gate on a config file, with stdout and stderr merged.
 
@@ -509,10 +531,22 @@ async def spawn_gate(config_path: Path, system: FakeSystem | None = None) -> asy
         program = [str(GATE)]
     else:
         program = ["-c", LAUNCHER, str(system.root), str(GATE.parent)]
-    return await asyncio.create_subprocess_exec(
+    process = await asyncio.create_subprocess_exec(
         sys.executable, "-I", *program, "--config", str(config_path),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
     )
+    _SPAWNED.append(process.pid)
+    return process
+
+
+async def reap(process: asyncio.subprocess.Process) -> None:
+    """Kill a gate process if it is still running and wait for it to exit."""
+    if process.returncode is None:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    await asyncio.wait_for(process.wait(), TIMEOUT)
 
 
 class GateProcess:
@@ -530,19 +564,23 @@ class GateProcess:
         self._reader: asyncio.Task | None = None
 
     async def start(self) -> None:
-        """Start the gate and wait for its listening line."""
+        """Start the gate and wait for its listening line; if it never comes, kill the gate."""
         self.process = await spawn_gate(self.config_path, self.system)
         assert self.process.stdout is not None
-        while True:
-            line = await asyncio.wait_for(self.process.stdout.readline(), TIMEOUT)
-            if not line:
-                await self.process.wait()
-                raise RuntimeError(f"gate exited {self.process.returncode}: {''.join(self._lines)}")
-            text = line.decode("utf-8", "replace")
-            self._lines.append(text)
-            if "listening on" in text:
-                self.port = int(text.rsplit(":", 1)[1].split()[0])
-                break
+        try:
+            while True:
+                line = await asyncio.wait_for(self.process.stdout.readline(), TIMEOUT)
+                if not line:
+                    await self.process.wait()
+                    raise RuntimeError(f"gate exited {self.process.returncode}: {''.join(self._lines)}")
+                text = line.decode("utf-8", "replace")
+                self._lines.append(text)
+                if "listening on" in text:
+                    self.port = int(text.rsplit(":", 1)[1].split()[0])
+                    break
+        except BaseException:
+            await self.kill()
+            raise
         self._reader = asyncio.create_task(self._collect())
 
     async def _collect(self) -> None:
@@ -596,14 +634,32 @@ class GateProcess:
         return await asyncio.wait_for(outcome(), TIMEOUT)
 
     async def stop(self) -> str:
-        """Stop the gate with SIGTERM and return everything it printed."""
-        if self.process and self.process.returncode is None:
-            self.process.send_signal(signal.SIGTERM)
-            await asyncio.wait_for(self.process.wait(), TIMEOUT)
-        if self._reader:
-            await asyncio.wait_for(self._reader, TIMEOUT)
-        self._dir.cleanup()
+        """Stop the gate with SIGTERM and return everything it printed.
+
+        A gate that doesn't stop in time is killed, and the test fails.
+        """
+        try:
+            if self.process and self.process.returncode is None:
+                self.process.send_signal(signal.SIGTERM)
+                try:
+                    await asyncio.wait_for(self.process.wait(), TIMEOUT)
+                except TimeoutError:
+                    raise AssertionError(f"gate still running {TIMEOUT:g} s after SIGTERM; killed: {self.output()}") from None
+            if self._reader:
+                await asyncio.wait_for(self._reader, TIMEOUT)
+        finally:
+            await self.kill()
         return "".join(self._lines)
+
+    async def kill(self) -> None:
+        """Kill the gate if it is still running, reap it and remove its config; safe to call again."""
+        try:
+            if self.process is not None:
+                await reap(self.process)
+        finally:
+            if self._reader is not None and not self._reader.done():
+                self._reader.cancel()
+            self._dir.cleanup()
 
 
 async def run_gate_to_exit(config_text: str) -> tuple[int, str]:
@@ -612,7 +668,10 @@ async def run_gate_to_exit(config_text: str) -> tuple[int, str]:
         path = Path(tmp) / "gate.conf"
         path.write_text(config_text)
         proc = await spawn_gate(path)
-        out, _ = await asyncio.wait_for(proc.communicate(), TIMEOUT)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), TIMEOUT)
+        finally:
+            await reap(proc)
         return proc.returncode or 0, out.decode("utf-8", "replace")
 
 
@@ -640,19 +699,21 @@ class GateTestCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.fake = FakeAmi()
         await self.fake.start()
+        # Cleanups run even when setUp or tearDown fails, so no gate outlives its test.
+        self.addAsyncCleanup(self.fake.stop)
         self.system = self.make_system()
         if self.system is not None:
             self.addCleanup(self.system.cleanup)
-        self.gate = GateProcess(self.make_config(self.fake.port), self.system)
-        await self.gate.start()
         self.clients: list[AmiClient] = []
         self._output: str | None = None
+        self.gate = GateProcess(self.make_config(self.fake.port), self.system)
+        self.addAsyncCleanup(self.gate.kill)
+        await self.gate.start()
 
     async def asyncTearDown(self) -> None:
         for client in self.clients:
             await client.close()
         await self.stop_gate()
-        await self.fake.stop()
 
     async def stop_gate(self) -> str:
         """Stop the gate (once) and return its whole output."""

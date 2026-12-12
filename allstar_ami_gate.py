@@ -30,6 +30,7 @@ import signal
 import socket
 import struct
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Literal, cast
 
@@ -72,6 +73,10 @@ KEEPALIVE_OPTIONS = (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 15), ("TCP_KEEPCNT"
 PASS_ANY = frozenset({"ping", "logoff", "events", "rptstatus", "rptlocalnodes"})
 
 LOGIN_NAME = re.compile(r"[A-Za-z0-9_.@-]+")
+# An unknown key is named in an error only if it looks like a setting name. A
+# secret written without its "=" is read as a key, so anything else is not quoted.
+SETTING_NAME = re.compile(r"[a-z0-9_]{1,32}")
+NOT_NAME_VALUE = "has a line that is not 'name = value'; is an '=' missing?"
 GENERAL_KEYS = {
     "listen", "port", "upstream_host", "upstream_port", "upstream_username", "upstream_secret",
     "local_nodes", "club", "outside",
@@ -116,14 +121,13 @@ STATUS_NODE_COMMAND = re.compile(r"rpt l?stats ([0-9]+)")
 # first character only (Yfoo would run Y too) and lowercase y waits for input,
 # so only the exact text passes.
 RX_AUDIO_STATS_COMMANDS = frozenset({"radio tune menu-support Y", "susb tune menu-support Y"})
-# ASCII digits only: \d and int() also accept other scripts' digits, which
-# would let a look-alike node number pass the check.
-NODE_NUMBER = re.compile(r"[0-9]+")
+# A node number as ASL assigns them: no leading zero, at most seven digits,
+# which covers EchoLink's 3xxxxxx. Every setting that takes node numbers, and
+# what `targets = any` admits, uses this one form, so a zero-padded or oversized
+# look-alike can't name, or fail to exclude, a node. ASCII digits only: \d and
+# int() also accept other scripts' digits.
+NODE_NUMBER = re.compile(r"[1-9][0-9]{0,6}")
 LINK_COMMAND = re.compile(r"rpt cmd ([0-9]+) ilink ([0-9]+) ([0-9]+)")
-# What `targets = any` admits: a node number as ASL assigns them (no leading
-# zero, at most seven digits, which covers EchoLink's 3xxxxxx), so "any" can't
-# carry an oversized or zero-padded look-alike of an excluded node.
-ANY_TARGET = re.compile(r"[1-9][0-9]{0,6}")
 DISCONNECT_ALL_COMMAND = re.compile(r"rpt cmd ([0-9]+) ilink 6")
 # DTMF reaches the node's whole function table, ilink with any node included,
 # so the section has no targets to check: turning it on trusts the write logins.
@@ -205,7 +209,7 @@ class Targets:
         """Why `target` may not be named in `section`, or None if it may."""
         if target in self.exclude:
             return f"{target} is excluded from {section} targets"
-        if target in self.nodes or (self.any_node and ANY_TARGET.fullmatch(target)):
+        if target in self.nodes or (self.any_node and NODE_NUMBER.fullmatch(target)):
             return None
         return f"{target} is not in {section} targets"
 
@@ -249,7 +253,37 @@ def _port(section: str, key: str, value: str) -> int:
     return port
 
 
-def _safe_parse_error(exc: configparser.Error) -> str:
+class _GateParser(configparser.ConfigParser):
+    """A ConfigParser that remembers which keys were not written as setting names.
+
+    configparser lower-cases every key, so a mixed-case secret written without
+    its "=" would otherwise pass for a setting name and be quoted in an error.
+    """
+
+    def __init__(self, inline_comments: bool) -> None:
+        """With `inline_comments`, " ; note" after a value is dropped."""
+        self.unquotable: set[str] = set()
+        super().__init__(
+            interpolation=None,
+            strict=True,
+            empty_lines_in_values=False,
+            inline_comment_prefixes=(";",) if inline_comments else None,
+        )
+
+    def optionxform(self, optionstr: str) -> str:
+        key = optionstr.lower()
+        if not SETTING_NAME.fullmatch(optionstr):
+            self.unquotable.add(key)
+        return key
+
+
+def _quotable(parser: configparser.RawConfigParser, key: str) -> bool:
+    """True if `key` was written as a setting name, so an error may name it."""
+    unquotable = parser.unquotable if isinstance(parser, _GateParser) else set()
+    return key not in unquotable and SETTING_NAME.fullmatch(key) is not None
+
+
+def _safe_parse_error(exc: configparser.Error, parser: configparser.RawConfigParser) -> str:
     """Describe a configparser error without quoting the line, which may hold a secret."""
     if isinstance(exc, configparser.MissingSectionHeaderError):
         return f"line {exc.lineno} comes before any [section]"
@@ -257,29 +291,32 @@ def _safe_parse_error(exc: configparser.Error) -> str:
         lines = ", ".join(str(lineno) for lineno, _ in exc.errors)
         return f"line {lines}: not 'name = value'"
     if isinstance(exc, configparser.DuplicateOptionError):
+        if not _quotable(parser, exc.option):
+            return f"[{exc.section}] {NOT_NAME_VALUE} (line {exc.lineno})"
         return f"[{exc.section}] {exc.option} is set twice (line {exc.lineno})"
     if isinstance(exc, configparser.DuplicateSectionError):
         return f"[{exc.section}] appears twice (line {exc.lineno})"
     return f"unreadable ({type(exc).__name__})"
 
 
-def _read_ini(path: str, inline_comments: bool) -> configparser.ConfigParser:
-    """Parse the file; with `inline_comments`, " ; note" after a value is dropped."""
-    parser = configparser.ConfigParser(
-        interpolation=None,
-        strict=True,
-        empty_lines_in_values=False,
-        inline_comment_prefixes=(";",) if inline_comments else None,
-    )
+def _read_config_file(path: str) -> str:
+    """The config file's text, read once per load so both parses see the same file."""
     try:
         with open(path, encoding="utf-8") as handle:
-            parser.read_file(handle, source=path)
+            return handle.read()
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc.strerror}") from None
     except UnicodeDecodeError:
         raise ConfigError(f"{path} is not UTF-8") from None
+
+
+def _parse_ini(text: str, path: str, inline_comments: bool) -> configparser.ConfigParser:
+    """Parse the file's text; with `inline_comments`, " ; note" after a value is dropped."""
+    parser = _GateParser(inline_comments)
+    try:
+        parser.read_string(text, source=path)
     except configparser.Error as exc:
-        raise ConfigError(_safe_parse_error(exc)) from None
+        raise ConfigError(_safe_parse_error(exc, parser)) from None
     return parser
 
 
@@ -298,6 +335,17 @@ def _refuse_comments_after_secrets(parsed: configparser.ConfigParser, raw: confi
                 )
 
 
+def _refuse_control_characters(section: str, key: str, value: str) -> None:
+    """Refuse a username or secret with a control character, without quoting it.
+
+    An indented line after a setting continues its value, so a wrapped line
+    would otherwise put a newline in the gate's own login to Asterisk.
+    """
+    # Category Cc: C0 (newline included), DEL and C1.
+    if any(unicodedata.category(ch) == "Cc" for ch in value):
+        raise ConfigError(f"[{section}] {key} contains a line break or other control character")
+
+
 def _refuse_placeholder(section: str, key: str, secret: str) -> None:
     """Refuse a secret still set to the example's placeholder, without quoting it."""
     if secret.strip().startswith(PLACEHOLDER_SECRET):
@@ -308,18 +356,19 @@ def load_config(path: str) -> Config:
     """Read and validate the config file, raising ConfigError on any problem."""
     # Asterisk's own .conf files take "; comment" after a value, so sysops will
     # too; configparser only treats it as a comment when whitespace precedes it.
-    parser = _read_ini(path, inline_comments=True)
-    _refuse_comments_after_secrets(parser, _read_ini(path, inline_comments=False))
+    text = _read_config_file(path)
+    parser = _parse_ini(text, path, inline_comments=True)
+    _refuse_comments_after_secrets(parser, _parse_ini(text, path, inline_comments=False))
 
     if not parser.has_section("general"):
         raise ConfigError("[general] section is missing")
     general = parser["general"]
-    unknown = set(general) - GENERAL_KEYS
-    if unknown:
-        raise ConfigError(f"[general] unknown setting: {', '.join(sorted(unknown))}")
+    _check_keys("general", general, GENERAL_KEYS)
     for key in ("listen", "upstream_username", "upstream_secret"):
         if not general.get(key, "").strip():
             raise ConfigError(f"[general] {key} is missing")
+    for key in ("upstream_username", "upstream_secret"):
+        _refuse_control_characters("general", key, general[key].strip())
     _refuse_placeholder("general", "upstream_secret", general["upstream_secret"])
 
     local_nodes = _node_list("general", "local_nodes", general.get("local_nodes", ""))
@@ -380,7 +429,10 @@ def load_config(path: str) -> Config:
 
 
 def _check_keys(section: str, values: configparser.SectionProxy, allowed: set[str]) -> None:
+    """Refuse a key the section doesn't take, naming it only if it looks like a setting name."""
     unknown = set(values) - allowed
+    if any(not _quotable(values.parser, key) for key in unknown):
+        raise ConfigError(f"[{section}] {NOT_NAME_VALUE}")
     if unknown:
         raise ConfigError(f"[{section}] unknown setting: {', '.join(sorted(unknown))}")
 
@@ -398,12 +450,18 @@ def _items(value: str) -> list[str]:
     return [item for item in re.split(r"[\s,]+", value.strip()) if item]
 
 
+def _not_a_node_number(section: str, key: str, item: str) -> ConfigError:
+    return ConfigError(
+        f"[{section}] {key}: {item!r} is not a node number as ASL writes it (no leading zero, at most seven digits)"
+    )
+
+
 def _node_list(section: str, key: str, value: str) -> frozenset[str]:
     """Node numbers separated by commas or spaces, kept as the digit strings sent on the wire."""
     nodes: set[str] = set()
     for item in _items(value):
         if not NODE_NUMBER.fullmatch(item):
-            raise ConfigError(f"[{section}] {key}: {item!r} is not a node number")
+            raise _not_a_node_number(section, key, item)
         nodes.add(item)
     return frozenset(nodes)
 
@@ -426,14 +484,7 @@ def _targets(section: str, value: str, exclude: str, groups: dict[str, frozenset
     for item in _items(exclude):
         if item.lower() == "any":
             raise ConfigError(f"[{section}] exclude can't be 'any'; list what to exclude")
-        found = _target_item(section, "exclude", item, groups, "'club', 'outside' or a node number")
-        # A zero-padded or oversized number would match nothing on the wire and
-        # exclude nothing without a word, so only ASL's own form is taken, from
-        # a group named here as well as from a number written here.
-        for node in sorted(found):
-            if not ANY_TARGET.fullmatch(node):
-                raise ConfigError(f"[{section}] exclude: {node!r} is not a node number as ASL writes it")
-        excluded |= found
+        excluded |= _target_item(section, "exclude", item, groups, "'club', 'outside' or a node number")
     return Targets(nodes=frozenset(nodes), any_node=any_node, exclude=frozenset(excluded))
 
 
@@ -446,6 +497,8 @@ def _target_item(section: str, key: str, item: str, groups: dict[str, frozenset[
         return groups[group]
     if NODE_NUMBER.fullmatch(item):
         return frozenset({item})
+    if item.isascii() and item.isdigit():
+        raise _not_a_node_number(section, key, item)
     raise ConfigError(f"[{section}] {key}: {item!r} is not {choices}")
 
 
@@ -475,9 +528,17 @@ def _load_login(section: str, name: str, values: configparser.SectionProxy) -> L
     secret = values.get("secret", "").strip()
     if not secret:
         raise ConfigError(f"[{section}] secret is missing")
+    _refuse_control_characters(section, "secret", secret)
     _refuse_placeholder(section, "secret", secret)
     networks = []
     for item in _items(values.get("permit", "")):
+        # ipaddress takes a zone since 3.9, but a permit can't be held to one
+        # interface: the gate compares addresses only.
+        if "%" in item:
+            raise ConfigError(
+                f"[{section}] permit: {item!r} has an IPv6 zone (%interface), which the gate would ignore;"
+                " list the address without it"
+            )
         try:
             networks.append(ipaddress.ip_network(item, strict=True))
         except ValueError:
@@ -769,7 +830,11 @@ class Upstream:
         keep_alive(writer)
         upstream = cls(reader, writer)
         try:
-            banner = await asyncio.wait_for(reader.readline(), UPSTREAM_TIMEOUT)
+            try:
+                banner = await asyncio.wait_for(reader.readline(), UPSTREAM_TIMEOUT)
+            except ValueError:
+                # readline() reports a line past the stream limit this way.
+                raise UpstreamError("Asterisk's banner is too long") from None
             if not banner.startswith(b"Asterisk Call Manager"):
                 raise UpstreamError("upstream port is not Asterisk Manager")
             headers = [
@@ -1268,9 +1333,11 @@ class Gate:
             return
         try:
             source = source_address(writer)
-        except BaseException:
+        except (TypeError, OSError):
+            # Reset before this task ran, so there is no peer address (None) to read;
+            # nothing was sent, so there is nothing to log.
             writer.close()
-            raise
+            return
         # Checked before the greeting, with no await before the session is
         # recorded, so a burst of connections can't slip past the limit together.
         if refusal := self.connection_refusal(source):
