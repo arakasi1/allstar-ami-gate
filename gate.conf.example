@@ -64,6 +64,10 @@ outside =
 ; address its permit no longer covers is cut off at once: its connection is
 ; reset, and its dashboard gets nothing more, not even events already queued for
 ; it. A changed mode applies to open sessions from their next command.
+;
+; At most 50 connections may wait to log in at once, whichever logins they
+; are for. Past that, a new connection is closed before the greeting until one
+; of them logs in, closes, or reaches the 30-second limit for logging in.
 
 ; A status-only login, for a dashboard that only displays the node.
 [login:viewer]
@@ -72,7 +76,9 @@ outside =
 secret = CHANGE-ME-viewer-secret
 ; The addresses this login may connect from: single addresses or networks
 ; (192.0.2.20, 198.51.100.0/24, 2001:db8::5), separated by commas or spaces.
-; A connection from anywhere else is refused.
+; A connection from an address no login permits is closed as soon as it
+; arrives, before the gate's greeting; one that another login permits gets
+; "Authentication failed" if it tries this login.
 permit = 192.0.2.20
 ; "read" or "write". A read login may only poll status: every link,
 ; disconnect and DTMF command is refused to it, even one turned on below.

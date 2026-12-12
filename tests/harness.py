@@ -365,7 +365,7 @@ def default_config(upstream_port: int) -> str:
 # and os.cpu_count answer from its figures.json, reread on every call. Only the
 # gate's own process is patched; what it sends still goes through the seam.
 LAUNCHER = """\
-import json, os, sys, warnings
+import asyncio, json, os, resource, sys, warnings
 # Shown, not ignored: an unclosed StreamWriter is a session the gate forgot to close.
 warnings.simplefilter("always", ResourceWarning)
 root, gate_dir = sys.argv[1], sys.argv[2]
@@ -405,6 +405,23 @@ def failing_start(self, *args, **kwargs):
         raise RuntimeError("node stats made to fail by the test")
     start_stats(self, *args, **kwargs)
 gate.StatsPublisher.__init__ = failing_start
+
+# A whole minute would hold each test that waits for a refusal summary.
+gate.REFUSAL_PERIOD = 1.0
+
+# FakeSystem.limit_files: once listening, the gate may open only that many more
+# files, so a few idle connections use up its file descriptors.
+start_server = asyncio.start_server
+async def limited_start_server(*args, **kwargs):
+    server = await start_server(*args, **kwargs)
+    spare_path = os.path.join(root, "files-spare")
+    if os.path.exists(spare_path):
+        with open(spare_path, encoding="utf-8") as handle:
+            spare = int(handle.read())
+        _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/proc/self/fd")) + spare, hard))
+    return server
+asyncio.start_server = limited_start_server
 sys.exit(gate.main(sys.argv[3:]))
 """
 
@@ -448,6 +465,10 @@ class FakeSystem:
     def fail_stats_start(self) -> None:
         """Make every later start of the gate's node stats raise an unexpected error."""
         (self.root / "fail-stats-start").touch()
+
+    def limit_files(self, spare: int) -> None:
+        """Let the gate, once listening, open only `spare` more files (Linux: needs /proc/self/fd)."""
+        (self.root / "files-spare").write_text(f"{spare}\n")
 
     @staticmethod
     def _replace(path: Path, text: str) -> None:

@@ -37,6 +37,10 @@ _Avoid_: connection (when the login matters), client
 The gate's own AMI session to Asterisk, opened for one session using the gate's loopback login.
 _Avoid_: backend connection, proxy connection
 
+**Connection waiting to log in**:
+A connection the gate has greeted that hasn't logged in yet, including one whose Login action is still waiting on Asterisk. At most 50 may wait at once.
+_Avoid_: pending connection, unauthenticated session
+
 **Revoked session**:
 A session whose login, after a reload, no longer exists or no longer permits its source. It is aborted at once.
 _Avoid_: dropped session, kicked session

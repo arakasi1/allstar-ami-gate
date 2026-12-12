@@ -159,6 +159,12 @@ In short:
 - `[node_stats]`: `enabled`, `interval` (seconds, at least 30; 300 if unset) and `temp_unit`
   (`F` or `C`; `F` if unset). See [Node stats](#node-stats).
 
+A connection from an address that no login's `permit` covers is closed as soon as the gate
+accepts it, before the greeting, so a dashboard set up from the wrong address sees its
+connection drop at once. At most 50 connections may wait to log in at once; past that, a new
+connection is closed the same way until one of them logs in, closes, or reaches the 30-second
+limit for logging in. Neither limit is a setting.
+
 Put every comment on a line of its own. The gate refuses a `; comment` after a secret, because
 a secret could itself contain ` ;` and would otherwise be cut short without a word.
 
@@ -275,6 +281,12 @@ command it allows or refuses except polls: `RptStatus`, `Ping`, and the commands
 `[status]` and `[rx_audio_stats]` are not logged, whether allowed or refused. Secrets never are.
 Client text is quoted, so it can't forge other fields.
 
+Connections closed before the greeting are counted rather than logged one by one. The first
+from each address in a minute gets a `connection refused:` line at once; when the minute ends,
+one `connections refused` line gives the counts per reason and the five addresses refused most.
+An accept that fails because the gate is out of file descriptors is counted the same way, with
+no address.
+
 ```
 INFO: listening on 192.0.2.10:5038
 INFO: login accepted: login="operator" source=192.0.2.21 mode=write
@@ -283,6 +295,8 @@ WARNING: refused: login="operator" source=192.0.2.21 action="Command" command="r
 WARNING: refused: login="operator" source=192.0.2.21 action="Command" command="core restart now" reason="Command not permitted by the gate"
 WARNING: refused: login="viewer" source=192.0.2.20 action="Command" command="rpt cmd 1999 ilink 3 1998" reason="login is read-only"
 WARNING: login refused: login="viewer" source=192.0.2.20 reason=wrong secret
+WARNING: connection refused: source=198.51.100.7 reason="source not permitted"
+WARNING: connections refused in the last 60 s: count=12 reasons="source not permitted: 12" sources="198.51.100.7: 12"
 ERROR: reload failed, keeping the old config: config error: [login:viewer] unknown setting: bogus
 INFO: reloaded: /etc/allstar-ami-gate/gate.conf
 INFO: node stats: publishing every 300 seconds to 1999
@@ -311,8 +325,8 @@ python3 -m unittest
 
 The tests need no node and no network. Each starts a real gate process in front of a fake
 Asterisk AMI on loopback, connects as a dashboard would, and checks only what the dashboard got
-back and what reached the fake. A few tests connect from 127.0.0.2 as a second source address;
-they skip themselves where that address can't be used.
+back and what reached the fake. A few tests connect from other loopback addresses (127.0.0.2
+and up) as other sources; they skip themselves where a second loopback address can't be used.
 
 Never point the gate or the tests at a live node while developing; use a throwaway one.
 

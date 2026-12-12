@@ -46,6 +46,22 @@ UPSTREAM_TIMEOUT = 8.0
 # unauthenticated connections can't pile up.
 LOGIN_DEADLINE = 30.0
 MAX_MESSAGES_BEFORE_LOGIN = 5
+# At most this many connections may wait to log in at once (Asterisk's own
+# authlimit default), so even a permitted source can't use up the gate's sockets.
+MAX_WAITING_FOR_LOGIN = 50
+# Connections refused before the greeting are summarised once a period: the
+# first from each source is logged at once, the rest only counted, so a flood
+# can't drown out the lines that matter.
+REFUSAL_PERIOD = 60.0
+# Sources remembered per period. Past this, a flood from many addresses is only
+# counted, so memory and the journal stay bounded.
+MAX_REFUSAL_SOURCES = 1000
+SUMMARY_SOURCES = 5
+# How asyncio reports an accept that failed for want of file descriptors or
+# memory. It retries a second later by itself, but logs a traceback for every
+# attempt, so the gate counts these with its refusals instead.
+ACCEPT_FAILURE_MESSAGE = "socket.accept() out of system resource"
+ACCEPT_FAILURE_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
 # TCP keepalive on dashboard and upstream connections: a host that vanished
 # without closing is dropped after 60 s idle and 4 unanswered probes 15 s apart.
 # Each is set only where the platform has the option.
@@ -1068,11 +1084,11 @@ class StatsPublisher:
 
 @dataclass
 class Session:
-    """One dashboard connection, from accept to close, as shutdown and a reload need to see it."""
+    """One dashboard connection, from greeting to close, as shutdown and a reload need to see it."""
 
     writer: asyncio.StreamWriter
     task: asyncio.Task | None
-    source: IpAddress | None = None
+    source: IpAddress
     # Set only once the login is accepted; until then a reload has nothing to recheck.
     login: Login | None = None
     upstream: Upstream | None = None
@@ -1096,6 +1112,62 @@ class Session:
             self.task.cancel()
 
 
+class RefusalLog:
+    """Connections refused before the greeting, counted per REFUSAL_PERIOD.
+
+    The first refusal from each source in a period is logged at once. When a
+    period in which anything was refused ends, one line sums it up: the counts
+    per reason and the sources refused most. A period starts at its first
+    refusal, so a quiet gate keeps no timer.
+    """
+
+    def __init__(self) -> None:
+        self.reasons: dict[str, int] = {}
+        # None stands for a failed accept, whose source is unknown.
+        self.sources: dict[IpAddress | None, int] = {}
+        self.overflow = False
+        self.timer: asyncio.TimerHandle | None = None
+
+    def add(self, source: IpAddress | None, reason: str) -> None:
+        """Count one refusal, logging it if it is its source's first this period."""
+        self.reasons[reason] = self.reasons.get(reason, 0) + 1
+        if source in self.sources:
+            self.sources[source] += 1
+        elif len(self.sources) < MAX_REFUSAL_SOURCES:
+            self.sources[source] = 1
+            shown = "-" if source is None else source
+            log.warning(f"connection refused: source={shown} reason={quote_for_log(reason)}")
+        else:
+            self.overflow = True
+        if self.timer is None:
+            self.timer = asyncio.get_running_loop().call_later(REFUSAL_PERIOD, self.summarise)
+
+    def summarise(self) -> None:
+        """Log the period's summary, if anything was refused, and start afresh."""
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        if not self.reasons:
+            return
+        reasons = ", ".join(f"{reason}: {count}" for reason, count in self.reasons.items())
+        # Most refused first; sorted() keeps first-seen order among equals.
+        named = sorted(((s, n) for s, n in self.sources.items() if s is not None), key=lambda item: -item[1])
+        sources = ", ".join(f"{source}: {count}" for source, count in named[:SUMMARY_SOURCES])
+        more = len(named) - SUMMARY_SOURCES
+        if self.overflow:
+            sources += f" and over {more} more"
+        elif more > 0:
+            sources += f" and {more} more"
+        shown = f" sources={quote_for_log(sources)}" if sources else ""
+        log.warning(
+            f"connections refused in the last {REFUSAL_PERIOD:g} s: count={sum(self.reasons.values())}"
+            f" reasons={quote_for_log(reasons)}{shown}"
+        )
+        self.reasons = {}
+        self.sources = {}
+        self.overflow = False
+
+
 class Gate:
     """Accepts dashboard connections and runs one session per client."""
 
@@ -1109,6 +1181,7 @@ class Gate:
         self.stats_task: asyncio.Task | None = None
         # Set at shutdown: a connection accepted just before shutdown is reset as soon as its task runs.
         self.stopping = False
+        self.refusals = RefusalLog()
 
     @staticmethod
     def stats_settings(config: Config) -> tuple[object, ...] | None:
@@ -1167,7 +1240,7 @@ class Gate:
         for session in list(self.sessions.values()):
             # Not logged in yet: one reloaded mid-login is rechecked after Upstream.open.
             # Revoked: it stays here until its task ends, and must not be closed twice.
-            if session.revoked or session.login is None or session.source is None:
+            if session.revoked or session.login is None:
                 continue
             current, ended = self.recheck(session.login, session.source)
             if ended:
@@ -1193,12 +1266,22 @@ class Gate:
             # sessions were aborted: since 3.12 shutdown would wait for it.
             reset(writer)
             return
-        session = Session(writer, asyncio.current_task())
+        try:
+            source = source_address(writer)
+        except BaseException:
+            writer.close()
+            raise
+        # Checked before the greeting, with no await before the session is
+        # recorded, so a burst of connections can't slip past the limit together.
+        if refusal := self.connection_refusal(source):
+            writer.close()
+            self.refusals.add(source, refusal)
+            return
+        session = Session(writer, asyncio.current_task(), source)
         self.sessions[writer] = session
         upstream: Upstream | None = None
         try:
             keep_alive(writer)
-            source = session.source = source_address(writer)
             writer.write(GREETING)
             login: Login | None = None
             loop = asyncio.get_running_loop()
@@ -1319,6 +1402,33 @@ class Gate:
             writer.close()
             self.sessions.pop(writer, None)
 
+    def connection_refusal(self, source: IpAddress) -> str | None:
+        """Why a new connection from `source` is closed before the greeting, or None to greet it.
+
+        A source no login permits is told so by the close (ADR 0001); within
+        permitted sources, which login is meant is only judged at Login.
+        """
+        if not any(login.permits(source) for login in self.config.logins.values()):
+            return "source not permitted"
+        # Not logged in yet, including one whose Login is still waiting on Asterisk.
+        waiting = sum(1 for session in self.sessions.values() if session.login is None)
+        if waiting >= MAX_WAITING_FOR_LOGIN:
+            return "too many connections waiting to log in"
+        return None
+
+    def loop_exception(self, loop: asyncio.AbstractEventLoop, context: dict[str, object]) -> None:
+        """Count a failed accept with the refusals; hand every other loop error to asyncio as usual."""
+        exc = context.get("exception")
+        if (
+            context.get("message") == ACCEPT_FAILURE_MESSAGE
+            and isinstance(exc, OSError)
+            and exc.errno in ACCEPT_FAILURE_ERRNOS
+        ):
+            name = errno.errorcode.get(exc.errno, str(exc.errno))
+            self.refusals.add(None, f"accept failed ({name})")
+            return
+        loop.default_exception_handler(context)
+
     def recheck(self, login: Login, source: IpAddress) -> tuple[Login, str | None]:
         """The login as the current config has it, or why its session must end.
 
@@ -1420,6 +1530,7 @@ async def serve(config: Config, path: str) -> None:
     gate = Gate(config)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
+    loop.set_exception_handler(gate.loop_exception)
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
     # Before "listening on": until it is set, SIGHUP's default action kills the gate.
@@ -1446,6 +1557,8 @@ async def serve(config: Config, path: str) -> None:
     gate.abort_all()
     await gate.stop_stats()
     await server.wait_closed()
+    # Cancels the summary timer, and logs what this period refused rather than losing it.
+    gate.refusals.summarise()
     log.info("stopped")
 
 
