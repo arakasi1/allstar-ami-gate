@@ -42,7 +42,9 @@ upstream_secret = CHANGE-ME-upstream-secret
 ; The AllStar node or nodes this gate serves, separated by commas or spaces.
 ; Every link, disconnect, DTMF or rpt stats command must name one of them as
 ; the node that acts, and node stats are set on each. Set this before turning
-; on any action but uptime and rx_audio_stats.
+; on any action but uptime and rx_audio_stats. Node numbers, here and in every
+; setting below, are written as ASL writes them: no leading zero, at most seven
+; digits.
 local_nodes = 1999
 
 ; A named group of nodes, usually your club's or your own other nodes. An
@@ -76,6 +78,8 @@ outside =
 secret = CHANGE-ME-viewer-secret
 ; The addresses this login may connect from: single addresses or networks
 ; (192.0.2.20, 198.51.100.0/24, 2001:db8::5), separated by commas or spaces.
+; An IPv6 address can't name an interface (fe80::1%eth0): the gate compares
+; addresses only.
 ; A connection from an address no login permits is closed as soon as it
 ; arrives, before the gate's greeting; one that another login permits gets
 ; "Authentication failed" if it tries this login.

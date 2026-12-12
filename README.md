@@ -156,6 +156,10 @@ In short:
   `rx_audio_stats`. Each has `enabled` (`yes` or `no`). The link sections also take `targets`:
   `any`, `club`, `outside` and node numbers, in any mix; and `exclude`, the same but `any`,
   which wins over `targets`.
+
+Every setting that takes node numbers takes them as ASL writes them: no leading zero, at most
+seven digits. A `permit` can't name an IPv6 interface (`fe80::1%eth0`), because the gate
+compares addresses only.
 - `[node_stats]`: `enabled`, `interval` (seconds, at least 30; 300 if unset) and `temp_unit`
   (`F` or `C`; `F` if unset). See [Node stats](#node-stats).
 
@@ -163,7 +167,7 @@ A connection from an address that no login's `permit` covers is closed as soon a
 accepts it, before the greeting, so a dashboard set up from the wrong address sees its
 connection drop at once. At most 50 connections may wait to log in at once; past that, a new
 connection is closed the same way until one of them logs in, closes, or reaches the 30-second
-limit for logging in. Neither limit is a setting.
+limit for logging in. Neither the check nor the limit is a setting.
 
 Put every comment on a line of its own. The gate refuses a `; comment` after a secret, because
 a secret could itself contain ` ;` and would otherwise be cut short without a word.

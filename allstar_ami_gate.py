@@ -43,8 +43,8 @@ MAX_HEADERS = 64
 STREAM_LIMIT = 4096
 UPSTREAM_LIMIT = 1_000_000
 UPSTREAM_TIMEOUT = 8.0
-# A client that hasn't logged in gets a short leash, so idle or chatty
-# unauthenticated connections can't pile up.
+# A connection waiting to log in gets a short leash, so idle or chatty ones
+# can't pile up.
 LOGIN_DEADLINE = 30.0
 MAX_MESSAGES_BEFORE_LOGIN = 5
 # At most this many connections may wait to log in at once (Asterisk's own
@@ -1234,7 +1234,7 @@ class RefusalLog:
 
 
 class Gate:
-    """Accepts dashboard connections and runs one session per client."""
+    """Accepts dashboard connections and runs one session per dashboard."""
 
     def __init__(self, config: Config) -> None:
         # Swapped whole on reload. Every decision reads it when it is made, so
@@ -1299,7 +1299,7 @@ class Gate:
             listen, port = self.listening_on
             log.warning(f"reload: listen and port changes need a restart; still listening as {listen} port {port}")
         old, self.config = self.config, config
-        # Revoked sessions are closed now, not at their next action: a client
+        # Revoked sessions are closed now, not at their next action: a dashboard
         # that only listens for events may never send one. Before node stats, so
         # a failure there can't leave one open.
         for session in list(self.sessions.values()):
@@ -1325,7 +1325,7 @@ class Gate:
         log.info(f"reloaded: {path}")
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """Run one client session until either side closes."""
+        """Run one session until the dashboard or the gate closes it."""
         if self.stopping:
             # Accepted before the server closed, but its task ran only after the
             # sessions were aborted: since 3.12 shutdown would wait for it.
