@@ -61,8 +61,9 @@ outside =
 ; letters, digits and _ . @ - only.
 ;
 ; On reload, a session whose login was removed, whose secret changed, or whose
-; address its permit no longer covers is closed at once. A changed mode applies
-; to open sessions from their next command.
+; address its permit no longer covers is cut off at once: its connection is
+; reset, and its dashboard gets nothing more, not even events already queued for
+; it. A changed mode applies to open sessions from their next command.
 
 ; A status-only login, for a dashboard that only displays the node.
 [login:viewer]

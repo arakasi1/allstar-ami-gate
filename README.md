@@ -243,14 +243,15 @@ Point each dashboard at the node's address, port 5038, with its gate login.
 
 ## Reload
 
-`sudo systemctl reload allstar-ami-gate` sends SIGHUP, and the gate rereads its config without
-dropping anyone:
+`sudo systemctl reload allstar-ami-gate` sends SIGHUP, and the gate rereads its config. It keeps
+every session the new config still permits:
 
 - Open sessions follow the new rules from their next action. A login whose `mode` changed gets
   the new mode.
 - A login that was removed, was given a new secret, or whose `permit` no longer covers the
   session's address loses that session, and its session to Asterisk, as soon as the reload
-  lands. Changing a secret is how to lock out a leaked one.
+  lands. The gate resets the dashboard's connection, so it gets nothing more, not even events
+  already on their way to it. Changing a secret is how to lock out a leaked one.
 - A change to `listen` or `port` needs a restart (`systemctl restart`). The gate logs a
   warning and applies the rest of the file.
 - A change to the `upstream_*` settings reaches new sessions only.

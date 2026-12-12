@@ -27,6 +27,8 @@ import math
 import os
 import re
 import signal
+import socket
+import struct
 import sys
 from dataclasses import dataclass, field
 from typing import Literal, cast
@@ -44,6 +46,10 @@ UPSTREAM_TIMEOUT = 8.0
 # unauthenticated connections can't pile up.
 LOGIN_DEADLINE = 30.0
 MAX_MESSAGES_BEFORE_LOGIN = 5
+# TCP keepalive on dashboard and upstream connections: a host that vanished
+# without closing is dropped after 60 s idle and 4 unanswered probes 15 s apart.
+# Each is set only where the platform has the option.
+KEEPALIVE_OPTIONS = (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 15), ("TCP_KEEPCNT", 4))
 
 # Read-only actions: status polls and session housekeeping change nothing on
 # the node, so a read login may send them. Matched lower-cased, as Asterisk does.
@@ -691,6 +697,38 @@ def source_address(writer: asyncio.StreamWriter) -> IpAddress:
     return address
 
 
+def keep_alive(writer: asyncio.StreamWriter) -> None:
+    """Turn on TCP keepalive, so a peer that vanished without closing is noticed in about two minutes."""
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name, value in KEEPALIVE_OPTIONS:
+            option = getattr(socket, name, None)
+            if option is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, option, value)
+    except OSError:
+        # Already reset by the peer: the connection is ending anyway.
+        pass
+
+
+def reset(writer: asyncio.StreamWriter) -> None:
+    """Close a connection with a reset, dropping everything still queued for the other end.
+
+    abort() drops asyncio's own buffer, but the kernel would still send its
+    send queue before the FIN; lingering for zero seconds discards that too.
+    """
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        except OSError:
+            # Already gone: there's nothing left to drop.
+            pass
+    writer.transport.abort()
+
+
 class UpstreamError(Exception):
     """Asterisk could not be reached or refused the gate's own login."""
 
@@ -712,6 +750,7 @@ class Upstream:
             )
         except (OSError, asyncio.TimeoutError) as exc:
             raise UpstreamError(f"cannot connect to {config.upstream_host}:{config.upstream_port}") from exc
+        keep_alive(writer)
         upstream = cls(reader, writer)
         try:
             banner = await asyncio.wait_for(reader.readline(), UPSTREAM_TIMEOUT)
@@ -1041,6 +1080,21 @@ class Session:
     # Set by a reload that ends the session; whatever the dashboard had already sent is then dropped.
     revoked: bool = False
 
+    def abort(self) -> None:
+        """End the session now: reset the dashboard's connection, and stop its relay, upstream session and task.
+
+        A graceful close would wait for the dashboard to read what is queued,
+        which a dashboard that has stopped reading never does.
+        """
+        if self.relay is not None:
+            self.relay.cancel()
+        if self.upstream is not None:
+            self.upstream.close()
+        reset(self.writer)
+        # Its own cleanup then runs at once, and nothing it had read but not yet handled is acted on.
+        if self.task is not None:
+            self.task.cancel()
+
 
 class Gate:
     """Accepts dashboard connections and runs one session per client."""
@@ -1053,6 +1107,8 @@ class Gate:
         self.listening_on = (config.listen, config.port)
         self.sessions: dict[asyncio.StreamWriter, Session] = {}
         self.stats_task: asyncio.Task | None = None
+        # Set at shutdown: a connection accepted just before shutdown is reset as soon as its task runs.
+        self.stopping = False
 
     @staticmethod
     def stats_settings(config: Config) -> tuple[object, ...] | None:
@@ -1105,9 +1161,9 @@ class Gate:
             listen, port = self.listening_on
             log.warning(f"reload: listen and port changes need a restart; still listening as {listen} port {port}")
         old, self.config = self.config, config
-        self.update_stats(old)
         # Revoked sessions are closed now, not at their next action: a client
-        # that only listens for events may never send one.
+        # that only listens for events may never send one. Before node stats, so
+        # a failure there can't leave one open.
         for session in list(self.sessions.values()):
             # Not logged in yet: one reloaded mid-login is rechecked after Upstream.open.
             # Revoked: it stays here until its task ends, and must not be closed twice.
@@ -1115,23 +1171,33 @@ class Gate:
                 continue
             current, ended = self.recheck(session.login, session.source)
             if ended:
+                session.revoked = True
+                session.abort()
                 log.warning(
                     f"closed: login={quote_for_log(session.login.name)} source={session.source}"
                     f" reason={quote_for_log(ended)}"
                 )
-                session.revoked = True
-                # The session's read then sees EOF and its cleanup closes the upstream.
-                session.writer.close()
             else:
                 session.login = current
+        try:
+            self.update_stats(old)
+        except Exception as exc:
+            # Optional, so the new rules stand; a later reload tries again.
+            log.error(f"node stats: cannot start: {type(exc).__name__}: {exc}")
         log.info(f"reloaded: {path}")
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """Run one client session until either side closes."""
+        if self.stopping:
+            # Accepted before the server closed, but its task ran only after the
+            # sessions were aborted: since 3.12 shutdown would wait for it.
+            reset(writer)
+            return
         session = Session(writer, asyncio.current_task())
         self.sessions[writer] = session
         upstream: Upstream | None = None
         try:
+            keep_alive(writer)
             source = session.source = source_address(writer)
             writer.write(GREETING)
             login: Login | None = None
@@ -1331,10 +1397,11 @@ class Gate:
         finally:
             writer.close()
 
-    def close_all(self) -> None:
-        """Close every client connection, for shutdown."""
+    def abort_all(self) -> None:
+        """Abort every session, for shutdown, so none can hold it up."""
+        self.stopping = True
         for session in list(self.sessions.values()):
-            session.writer.close()
+            session.abort()
 
     async def stop_stats(self) -> None:
         """Stop the stats publisher, if running, and close its session, for shutdown."""
@@ -1373,8 +1440,10 @@ async def serve(config: Config, path: str) -> None:
         log.info(f"listening on {shown}:{port}")
     gate.update_stats(None)
     await stop.wait()
+    # Closed first, so nothing is accepted while the sessions are aborted. Since
+    # 3.12 wait_closed() waits for every connection, which the aborts end at once.
     server.close()
-    gate.close_all()
+    gate.abort_all()
     await gate.stop_stats()
     await server.wait_closed()
     log.info("stopped")

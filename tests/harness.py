@@ -74,6 +74,24 @@ class FakeConnection:
         """Push bytes (an event, say) to the gate."""
         self.writer.write(data)
 
+    async def flood(self, event: bytes, cap: int = 64 * 1024 * 1024) -> int:
+        """Send `event` over and over until the gate stops taking them; return the bytes sent.
+
+        The gate stops reading once its dashboard has stopped reading and every
+        buffer between them is full. `cap` keeps a gate that never stops from
+        hanging the test.
+        """
+        sent = 0
+        while sent < cap:
+            for _ in range(64):
+                self.writer.write(event)
+                sent += len(event)
+            try:
+                await asyncio.wait_for(self.writer.drain(), 0.5)
+            except TimeoutError:
+                return sent
+        raise AssertionError(f"the gate took {sent} bytes and kept reading")
+
     def commands(self) -> list[str]:
         """The Command header of every Command action received so far."""
         return [header(m, "command") or "" for m in self.messages() if header(m, "action") == "Command"]
@@ -256,6 +274,69 @@ class AmiClient:
             pass
 
 
+class StalledDashboard:
+    """A dashboard that logs in with events on and then reads nothing, as a frozen browser does.
+
+    A plain socket, not asyncio streams: a StreamReader keeps reading in the
+    background, so it would never stall.
+    """
+
+    def __init__(self, sock: socket.socket, reply: bytes) -> None:
+        self.sock = sock
+        self.reply = reply
+
+    @classmethod
+    async def connect(cls, port: int, user: str, secret: str) -> "StalledDashboard":
+        """Connect, log in with events on, and read only the greeting and the login reply."""
+        sock = socket.socket()
+        # Small, so the gate's queue to it backs up after a few events rather than megabytes.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        sock.setblocking(False)
+        loop = asyncio.get_running_loop()
+        try:
+            await asyncio.wait_for(loop.sock_connect(sock, ("127.0.0.1", port)), TIMEOUT)
+            login = build(
+                ("Action", "Login"), ("Username", user), ("Secret", secret), ("Events", "on"), ("ActionID", "login-1")
+            )
+            await loop.sock_sendall(sock, login)
+            received = b""
+            # The greeting is one line; the login reply ends with a blank line.
+            while b"\r\n\r\n" not in received:
+                chunk = await asyncio.wait_for(loop.sock_recv(sock, 1), TIMEOUT)
+                if not chunk:
+                    raise AssertionError(f"gate closed during login: {received!r}")
+                received += chunk
+        except BaseException:
+            sock.close()
+            raise
+        return cls(sock, received)
+
+    async def read_rest(self, seconds: float = 2.0) -> tuple[int, str]:
+        """Read everything the gate still delivers, for up to `seconds`.
+
+        Returns the bytes read and how the connection ended in that time:
+        "reset", "eof", or "open" if it hadn't ended.
+        """
+        loop = asyncio.get_running_loop()
+        end = loop.time() + seconds
+        total = 0
+        while True:
+            try:
+                chunk = await asyncio.wait_for(loop.sock_recv(self.sock, 65536), max(0.0, end - loop.time()))
+            except TimeoutError:
+                # Caught first: since 3.11 TimeoutError is an OSError.
+                return total, "open"
+            except ConnectionResetError:
+                return total, "reset"
+            if not chunk:
+                return total, "eof"
+            total += len(chunk)
+
+    def close(self) -> None:
+        """Close the socket."""
+        self.sock.close()
+
+
 def default_config(upstream_port: int) -> str:
     """A minimal valid config with one read login and one write login."""
     return textwrap.dedent(f"""\
@@ -316,6 +397,14 @@ gate.HWMON_DIR = os.path.join(root, "sys", "class", "hwmon")
 gate.THERMAL_DIR = os.path.join(root, "sys", "class", "thermal")
 # The real floor would hold each test for half a minute.
 gate.NODE_STATS_MIN_INTERVAL = 0.0
+
+# FakeSystem.fail_stats_start: node stats then fail to start, as an unexpected error would.
+start_stats = gate.StatsPublisher.__init__
+def failing_start(self, *args, **kwargs):
+    if os.path.exists(os.path.join(root, "fail-stats-start")):
+        raise RuntimeError("node stats made to fail by the test")
+    start_stats(self, *args, **kwargs)
+gate.StatsPublisher.__init__ = failing_start
 sys.exit(gate.main(sys.argv[3:]))
 """
 
@@ -355,6 +444,10 @@ class FakeSystem:
             path.unlink(missing_ok=True)
         else:
             self._replace(path, text)
+
+    def fail_stats_start(self) -> None:
+        """Make every later start of the gate's node stats raise an unexpected error."""
+        (self.root / "fail-stats-start").touch()
 
     @staticmethod
     def _replace(path: Path, text: str) -> None:

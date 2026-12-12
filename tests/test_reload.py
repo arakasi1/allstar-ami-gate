@@ -1,4 +1,4 @@
-"""Reloading the config on SIGHUP, as `systemctl reload` does, without dropping sessions."""
+"""Reloading the config on SIGHUP, as `systemctl reload` does: permitted sessions carry on, revoked ones end."""
 
 from __future__ import annotations
 

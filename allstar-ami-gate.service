@@ -11,8 +11,10 @@ Type=exec
 User=allstar-ami-gate
 Group=allstar-ami-gate
 ExecStart=/usr/bin/python3 -I /usr/local/bin/allstar-ami-gate --config /etc/allstar-ami-gate/gate.conf
-# Rereads the config without dropping sessions. A rejected file keeps the old
-# rules and logs "reload failed", so check the journal after a reload.
+# Rereads the config and keeps every session the new config still permits. A
+# session whose login was removed, whose secret changed, or whose address is no
+# longer permitted is cut off at once. A rejected file keeps the old rules and
+# logs "reload failed", so check the journal after a reload.
 ExecReload=/bin/kill -HUP $MAINPID
 
 # At boot a tailnet address may not exist yet, and the gate exits 1 when it
