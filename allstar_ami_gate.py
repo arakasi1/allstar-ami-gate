@@ -361,7 +361,7 @@ def _refuse_comments_after_secrets(parsed: configparser.ConfigParser, raw: confi
 def _refuse_control_characters(section: str, key: str, value: str) -> None:
     """Refuse a username or secret with a control character, without quoting it.
 
-    A value over two lines is refused before this; an escape, DEL or C1
+    A value over more than one line is refused before this; an escape, DEL or C1
     character on one line would otherwise reach the gate's own login to Asterisk.
     """
     # Category Cc: C0 (newline included), DEL and C1.

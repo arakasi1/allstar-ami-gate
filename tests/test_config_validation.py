@@ -53,19 +53,9 @@ def _node_cases() -> list[Case]:
 
 NODE_CASES = _node_cases()
 
-# The tail of each value is what a stray line or control character would carry; it must never be echoed.
+# What a stray line or a control character would carry; it must never be echoed.
 HIDDEN = "Hidden-S3cret-tail"
-MULTILINE = "runs over more than one line; put it on one line"
 CONTROL_CASES: list[Case] = [
-    ("upstream_username over two lines",
-     lambda t: t.replace(f"upstream_username = {UPSTREAM_USER}\n", f"upstream_username = {UPSTREAM_USER}\n  {HIDDEN}\n"),
-     f"[general] upstream_username {MULTILINE}"),
-    ("upstream_secret over two lines",
-     lambda t: t.replace(f"upstream_secret = {UPSTREAM_SECRET}\n", f"upstream_secret = {UPSTREAM_SECRET}\n  {HIDDEN}\n"),
-     f"[general] upstream_secret {MULTILINE}"),
-    ("login secret over two lines",
-     lambda t: t.replace(f"secret = {WRITER_SECRET}\n", f"secret = {WRITER_SECRET}\n  {HIDDEN}\n"),
-     f"[login:writer] secret {MULTILINE}"),
     ("login secret with an escape",
      lambda t: t.replace(f"secret = {VIEWER_SECRET}\n", f"secret = viewer-\x1b{HIDDEN}\n"),
      "[login:viewer] secret contains a line break or other control character"),
@@ -115,6 +105,9 @@ MALFORMED_CASES: list[Case] = [
 ]
 
 
+MULTILINE = "runs over more than one line; put it on one line"
+
+
 def _continued(line: str) -> Callable[[str], str]:
     """Break the config by putting an indented HIDDEN line under `line`, which configparser joins onto it."""
     return lambda t: t.replace(f"{line}\n", f"{line}\n  {HIDDEN}\n", 1)
@@ -128,6 +121,11 @@ MULTILINE_CASES: list[Case] = [
     ("outside", _continued("outside = 1995"), f"[general] outside {MULTILINE}"),
     ("permit", _continued("permit = 127.0.0.0/8"), f"[login:writer] permit {MULTILINE}"),
     ("targets", _continued("targets = club, 1997"), f"[connect] targets {MULTILINE}"),
+    ("upstream_username", _continued(f"upstream_username = {UPSTREAM_USER}"), f"[general] upstream_username {MULTILINE}"),
+    ("upstream_secret", _continued(f"upstream_secret = {UPSTREAM_SECRET}"), f"[general] upstream_secret {MULTILINE}"),
+    ("login secret", _continued(f"secret = {WRITER_SECRET}"), f"[login:writer] secret {MULTILINE}"),
+    # A value in [DEFAULT] reaches every section, so it is checked too, under its own section.
+    ("a value in [DEFAULT]", lambda t: f"[DEFAULT]\nenabled = no\n  {HIDDEN}\n\n{t}", f"[DEFAULT] enabled {MULTILINE}"),
     ("exclude",
      lambda t: t.replace("targets = club, 1997\n", f"targets = club, 1997\nexclude = 1995\n  {HIDDEN}\n", 1),
      f"[connect] exclude {MULTILINE}"),
@@ -161,7 +159,7 @@ class ConfigRulesAtStartTests(unittest.IsolatedAsyncioTestCase):
     async def test_node_numbers_must_be_written_as_asl_writes_them_in_every_setting(self) -> None:
         await self.assert_exit_2(NODE_CASES)
 
-    async def test_control_characters_and_continuation_lines_are_refused_in_usernames_and_secrets(self) -> None:
+    async def test_control_characters_are_refused_in_usernames_and_secrets(self) -> None:
         await self.assert_exit_2(CONTROL_CASES)
 
     async def test_a_value_over_more_than_one_line_is_refused_and_not_echoed(self) -> None:
@@ -213,7 +211,7 @@ class ConfigRulesOnReloadTests(ReloadTestCase):
     async def test_node_numbers_must_be_written_as_asl_writes_them_in_every_setting(self) -> None:
         await self.assert_kept(NODE_CASES)
 
-    async def test_control_characters_and_continuation_lines_are_refused_in_usernames_and_secrets(self) -> None:
+    async def test_control_characters_are_refused_in_usernames_and_secrets(self) -> None:
         await self.assert_kept(CONTROL_CASES)
 
     async def test_a_value_over_more_than_one_line_is_refused_and_not_echoed(self) -> None:

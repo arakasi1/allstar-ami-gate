@@ -12,7 +12,7 @@
 ; Format: "name = value", one per line. Put every comment on a line of its
 ; own. The gate refuses a "; comment" after a secret, because a secret could
 ; itself contain " ;". Don't indent a value: an indented line joins the
-; setting above it, and the gate refuses a setting over two lines.
+; setting above it, and the gate refuses a setting over more than one line.
 ;
 ; After an edit, run "systemctl reload allstar-ami-gate" and look for
 ; "reloaded" (or "reload failed", with the reason) in the journal.
