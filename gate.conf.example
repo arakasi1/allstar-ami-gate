@@ -67,9 +67,10 @@ outside =
 ; reset, and its dashboard gets nothing more, not even events already queued for
 ; it. A changed mode applies to open sessions from their next command.
 ;
-; At most 50 connections may wait to log in at once, whichever logins they
-; are for. Past that, a new connection is closed before the greeting until one
-; of them logs in, closes, or reaches the 30-second limit for logging in.
+; At most 5 connections from any one address, and 50 in all, may wait to log
+; in at once, whichever logins they are for. Past either limit, a new connection
+; is closed before the greeting until one of them logs in, closes, or reaches
+; the 30-second limit for logging in.
 
 ; A status-only login, for a dashboard that only displays the node.
 [login:viewer]

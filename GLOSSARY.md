@@ -38,7 +38,7 @@ The gate's own AMI session to Asterisk, opened for one session using the gate's 
 _Avoid_: backend connection, proxy connection
 
 **Connection waiting to log in**:
-A connection the gate has greeted that hasn't logged in yet, including one whose Login action is still waiting on Asterisk. At most 50 may wait at once.
+A connection the gate has greeted that hasn't logged in yet, including one whose Login action is still waiting on Asterisk. At most 5 from any one source, and 50 in all, may wait at once.
 _Avoid_: pending connection, unauthenticated session
 
 **Revoked session**:

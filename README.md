@@ -165,9 +165,10 @@ compares addresses only.
 
 A connection from an address that no login's `permit` covers is closed as soon as the gate
 accepts it, before the greeting, so a dashboard set up from the wrong address sees its
-connection drop at once. At most 50 connections may wait to log in at once; past that, a new
-connection is closed the same way until one of them logs in, closes, or reaches the 30-second
-limit for logging in. Neither the check nor the limit is a setting.
+connection drop at once. At most 5 connections from any one address, and 50 in all, may wait
+to log in at once; past either limit, a new connection is closed the same way until one of them
+logs in, closes, or reaches the 30-second limit for logging in. Neither the check nor the limits
+are settings.
 
 Put every comment on a line of its own. The gate refuses a `; comment` after a secret, because
 a secret could itself contain ` ;` and would otherwise be cut short without a word.
