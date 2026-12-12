@@ -1,4 +1,4 @@
-"""Config rules: node numbers as ASL writes them, one-line secrets, unscoped permits, and errors that echo nothing.
+"""Config rules: node numbers as ASL writes them, one-line values, unscoped permits, and errors that echo nothing.
 
 Each rule is checked both ways a sysop meets it: a gate started on the bad
 config exits 2 with the message, and a reload with it keeps the old rules.
@@ -55,16 +55,17 @@ NODE_CASES = _node_cases()
 
 # The tail of each value is what a stray line or control character would carry; it must never be echoed.
 HIDDEN = "Hidden-S3cret-tail"
+MULTILINE = "runs over more than one line; put it on one line"
 CONTROL_CASES: list[Case] = [
     ("upstream_username over two lines",
      lambda t: t.replace(f"upstream_username = {UPSTREAM_USER}\n", f"upstream_username = {UPSTREAM_USER}\n  {HIDDEN}\n"),
-     "[general] upstream_username contains a line break or other control character"),
+     f"[general] upstream_username {MULTILINE}"),
     ("upstream_secret over two lines",
      lambda t: t.replace(f"upstream_secret = {UPSTREAM_SECRET}\n", f"upstream_secret = {UPSTREAM_SECRET}\n  {HIDDEN}\n"),
-     "[general] upstream_secret contains a line break or other control character"),
+     f"[general] upstream_secret {MULTILINE}"),
     ("login secret over two lines",
      lambda t: t.replace(f"secret = {WRITER_SECRET}\n", f"secret = {WRITER_SECRET}\n  {HIDDEN}\n"),
-     "[login:writer] secret contains a line break or other control character"),
+     f"[login:writer] secret {MULTILINE}"),
     ("login secret with an escape",
      lambda t: t.replace(f"secret = {VIEWER_SECRET}\n", f"secret = viewer-\x1b{HIDDEN}\n"),
      "[login:viewer] secret contains a line break or other control character"),
@@ -114,6 +115,32 @@ MALFORMED_CASES: list[Case] = [
 ]
 
 
+def _continued(line: str) -> Callable[[str], str]:
+    """Break the config by putting an indented HIDDEN line under `line`, which configparser joins onto it."""
+    return lambda t: t.replace(f"{line}\n", f"{line}\n  {HIDDEN}\n", 1)
+
+
+MULTILINE_CASES: list[Case] = [
+    ("listen", _continued("listen = 127.0.0.1"), f"[general] listen {MULTILINE}"),
+    ("upstream_host", _continued("upstream_host = 127.0.0.1"), f"[general] upstream_host {MULTILINE}"),
+    ("local_nodes", _continued("local_nodes = 1999"), f"[general] local_nodes {MULTILINE}"),
+    ("club", _continued("club = 1998, 1996"), f"[general] club {MULTILINE}"),
+    ("outside", _continued("outside = 1995"), f"[general] outside {MULTILINE}"),
+    ("permit", _continued("permit = 127.0.0.0/8"), f"[login:writer] permit {MULTILINE}"),
+    ("targets", _continued("targets = club, 1997"), f"[connect] targets {MULTILINE}"),
+    ("exclude",
+     lambda t: t.replace("targets = club, 1997\n", f"targets = club, 1997\nexclude = 1995\n  {HIDDEN}\n", 1),
+     f"[connect] exclude {MULTILINE}"),
+    # The first line empty and the value under it: still more than one line.
+    ("permit written on the next line", lambda t: t.replace("permit = 127.0.0.1\n", "permit =\n  127.0.0.1\n", 1),
+     f"[login:viewer] permit {MULTILINE}"),
+    # A line that can't be named keeps the generic message, continuation or not.
+    ("a line missing its '=' with a line under it",
+     lambda t: t.replace(f"secret = {WRITER_SECRET}\n", f"{WOULD_BE_SECRET}\n  {HIDDEN}\n", 1),
+     f"[login:writer] {NOT_NAME_VALUE}"),
+]
+
+
 class ConfigRulesAtStartTests(unittest.IsolatedAsyncioTestCase):
     """A gate started on a config that breaks a rule exits 2 with the reason, quoting no secret."""
 
@@ -136,6 +163,9 @@ class ConfigRulesAtStartTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_control_characters_and_continuation_lines_are_refused_in_usernames_and_secrets(self) -> None:
         await self.assert_exit_2(CONTROL_CASES)
+
+    async def test_a_value_over_more_than_one_line_is_refused_and_not_echoed(self) -> None:
+        await self.assert_exit_2(MULTILINE_CASES)
 
     async def test_a_scoped_ipv6_permit_is_refused(self) -> None:
         await self.assert_exit_2(SCOPED_CASES)
@@ -185,6 +215,9 @@ class ConfigRulesOnReloadTests(ReloadTestCase):
 
     async def test_control_characters_and_continuation_lines_are_refused_in_usernames_and_secrets(self) -> None:
         await self.assert_kept(CONTROL_CASES)
+
+    async def test_a_value_over_more_than_one_line_is_refused_and_not_echoed(self) -> None:
+        await self.assert_kept(MULTILINE_CASES)
 
     async def test_a_scoped_ipv6_permit_is_refused(self) -> None:
         await self.assert_kept(SCOPED_CASES)
