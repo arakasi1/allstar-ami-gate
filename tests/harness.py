@@ -47,6 +47,11 @@ def header(raw: str, name: str) -> str | None:
     return None
 
 
+def outputs(raw: str) -> list[str]:
+    """Every Output: line of one AMI message, in order."""
+    return [value for name, value in split_headers(raw) if name == "output"]
+
+
 def build(*pairs: tuple[str, str]) -> bytes:
     """An AMI message from header pairs, CRLF-terminated."""
     return ("".join(f"{k}: {v}\r\n" for k, v in pairs) + "\r\n").encode()
@@ -109,6 +114,15 @@ class FakeConnection:
         return await asyncio.wait_for(enough(), TIMEOUT)
 
 
+@dataclass
+class Played:
+    """One `rpt localplay` as the fake saw it: the file Asterisk would open, read when the command came."""
+
+    node: str
+    path: str
+    files: dict[str, tuple[int, bytes]]  # by file name: permission bits and contents
+
+
 class FakeAmi:
     """An in-process Asterisk AMI that records what it gets and answers from a script."""
 
@@ -129,8 +143,20 @@ class FakeAmi:
         # Clear to hold every Login reply until it is set again.
         self.login_released = asyncio.Event()
         self.login_released.set()
+        self.played: list[Played] = []
         self.server: asyncio.base_events.Server | None = None
         self.port = 0
+
+    def look_at_sound(self, command: str) -> None:
+        """Record what an `rpt localplay <node> <path>` would find: every <path>.<extension>, as Asterisk looks."""
+        words = command.split()
+        if words[:2] != ["rpt", "localplay"] or len(words) != 4:
+            return
+        path = Path(words[3])
+        files = {
+            file.name: (file.stat().st_mode & 0o777, file.read_bytes()) for file in path.parent.glob(f"{path.name}.*")
+        }
+        self.played.append(Played(words[2], words[3], files))
 
     async def start(self) -> None:
         """Listen on a free loopback port."""
@@ -202,6 +228,8 @@ class FakeAmi:
                     action = (header(text, "action") or "").lower()
                     if action == "login":
                         await self.login_released.wait()
+                    if action == "command":
+                        self.look_at_sound(header(text, "command") or "")
                     writer.write(self.reply(text))
                     if action == "logoff" or (action == "login" and b"Error" in self.reply(text)):
                         await writer.drain()
@@ -401,6 +429,14 @@ gate.THERMAL_DIR = os.path.join(root, "sys", "class", "thermal")
 # The real floor would hold each test for half a minute.
 gate.NODE_STATS_MIN_INTERVAL = 0.0
 
+# FakeSystem.set_constants: limits a test can't wait out or reach, such as the time a rendered text is kept.
+constants_path = os.path.join(root, "constants.json")
+if os.path.exists(constants_path):
+    with open(constants_path, encoding="utf-8") as handle:
+        for name, value in json.load(handle).items():
+            assert hasattr(gate, name), name
+            setattr(gate, name, value)
+
 # FakeSystem.fail_stats_start: node stats then fail to start, as an unexpected error would.
 start_stats = gate.StatsPublisher.__init__
 def failing_start(self, *args, **kwargs):
@@ -468,6 +504,10 @@ class FakeSystem:
     def fail_stats_start(self) -> None:
         """Make every later start of the gate's node stats raise an unexpected error."""
         (self.root / "fail-stats-start").touch()
+
+    def set_constants(self, **constants: float) -> None:
+        """Start the gate with these module constants changed."""
+        self._replace(self.root / "constants.json", json.dumps(constants))
 
     def limit_files(self, spare: int) -> None:
         """Let the gate, once listening, open only `spare` more files (Linux: needs /proc/self/fd)."""

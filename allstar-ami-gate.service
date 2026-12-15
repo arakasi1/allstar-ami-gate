@@ -23,8 +23,19 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=2
+# With [speak] on, a text-to-speech program may be killed when memory runs out.
+# That costs one text. The default, stop, would take the whole gate down with it.
+OOMPolicy=continue
 
-# The gate only listens on one port and talks to Asterisk on loopback.
+# Where [speak] puts its rendered audio: /run/allstar-ami-gate, the gate's own,
+# which Asterisk (another user) can read. With the lines below, nowhere else
+# that the gate can write is visible to Asterisk. Emptied at every stop.
+RuntimeDirectory=allstar-ami-gate
+RuntimeDirectoryMode=0755
+
+# The gate only listens on one port and talks to Asterisk on loopback. With
+# [speak] on it also runs the text-to-speech and sox programs, under the same
+# limits.
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectSystem=strict

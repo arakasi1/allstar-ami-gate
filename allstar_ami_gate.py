@@ -9,7 +9,9 @@ client bytes are never relayed upstream. Asterisk's replies and events are
 relayed back unchanged, one whole message at a time.
 
 Optionally ([node_stats]) the gate also sets the machine's figures on its
-local nodes as rpt variables, over a session of its own.
+local nodes as rpt variables, over a session of its own. And optionally
+([speak], [play]) it renders a short text, or picks a saved sound, and has a
+local node play it on its own RF.
 """
 
 from __future__ import annotations
@@ -26,6 +28,8 @@ import logging
 import math
 import os
 import re
+import secrets
+import select
 import signal
 import socket
 import struct
@@ -163,6 +167,68 @@ CPU_LABEL_HINTS = ("cpu", "core", "package", "tctl", "tdie", "soc", "pck")
 TEMP_BANDS = {"C": ((50, "lightgreen"), (60, "yellow")), "F": ((140, "lightgreen"), (158, "yellow"))}
 TEMP_HOT = "#fa4c2d"
 
+# The gate's own commands: sent as `Action: Command` like any other, so a gate
+# without them, or Asterisk itself, answers with its ordinary error. They are
+# never forwarded; what they do reaches Asterisk as `rpt localplay`, which plays
+# on the node's own RF and is not sent to its links.
+PLAY_SECTION = "play"
+SPEAK_SECTION = "speak"
+# The probe: what the login is offered. It only tells, so any login may ask, and
+# like the polls it is not logged.
+FEATURES_COMMAND = "gate features"
+OWN_SECTIONS = frozenset({PLAY_SECTION, SPEAK_SECTION})
+PLAY_KEYS = {"enabled", "folder"}
+SOUNDS_COMMAND = re.compile(r"gate sounds ([0-9]+)")
+PLAY_COMMAND = re.compile(r"gate play ([0-9]+) (\S+)")
+# No "/" or ".", so a name can't leave the folder or pick an extension.
+SOUND_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+# What Asterisk can play by name, as its file formats spell their extensions.
+SOUND_EXTENSIONS = frozenset({"alaw", "al", "g722", "gsm", "sln", "sln16", "ul", "ulaw", "wav"})
+# A folder Asterisk will be told to play from. The CLI splits a command at
+# spaces and gives quotes and backslashes a meaning, and app_rpt keeps 400
+# characters of the path, so only a plain, short one is taken.
+SOUND_FOLDER = re.compile(r"(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+")
+MAX_FOLDER = 200
+
+SPEAK_KEYS = {"enabled", "folder", "command", "sox", "max_chars"}
+# Two steps, because rendering can take a minute and only the dashboard can tell
+# when the node is unkeyed: render answers with an id, speak plays it at once.
+RENDER_COMMAND = re.compile(r"gate render ([0-9]+) (.+)")
+SPEAK_COMMAND = re.compile(r"gate speak ([0-9]+) (\S+)")
+# The unit's RuntimeDirectory: the one place the gate can write that Asterisk can read.
+SPEAK_FOLDER = "/run/allstar-ami-gate"
+# asl3-tts's piper and voice. `--output_file -` writes the WAV to stdout.
+SPEAK_PROGRAM = "/usr/bin/piper --model /var/lib/piper-tts/en_US-amy-low.onnx --output_file -"
+SPEAK_SOX = "/usr/bin/sox"
+# WAV in, 8 kHz mono mu-law out, which Asterisk plays as a .ul file.
+SOX_ARGS = ("-t", "wav", "-", "-r", "8000", "-c", "1", "-t", "ul", "-")
+MULAW_RATE = 8000
+MAX_SPEECH_SECONDS = 60
+# The WAV that comes before it: up to 48 kHz 16-bit stereo, and a header.
+MAX_WAV = MAX_SPEECH_SECONDS * 48000 * 4 + 4096
+SPEAK_DEFAULT_CHARS = 300
+# So that the command's line fits in MAX_LINE bytes, a seven-digit node and all,
+# even if every letter is accented (two bytes each).
+SPEAK_MOST_CHARS = 480
+# Spoken besides letters and ASCII digits. Left out on purpose: anything a speech
+# program might read as markup (< > [ ] { } | \\ ` = * _ ~ ^).
+SPEAK_PUNCTUATION = frozenset(" .,;:!?'\"()-/&%+#@$\u00b0\u2013\u2014\u2018\u2019\u201c\u201d\u2026")
+# All the environment a speech program gets.
+PROGRAM_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+# For both programs together. A small node takes many seconds to load a voice.
+RENDER_TIMEOUT = 60.0
+# A rendered text can be spoken for this long, and its file is kept as long again
+# once it is: app_rpt opens it only when it starts playing, which a node set to
+# hold its announcements puts off until it is unkeyed.
+SPEAK_KEEP = 600.0
+# So that many files, spoken or not and at most 60 seconds each, is all a node can
+# hold on disk. Texts nobody speaks may take only a few of those places.
+MAX_KEPT_PER_NODE = 20
+MAX_UNSPOKEN_PER_NODE = 5
+RENDERED_FILE = re.compile(r"speak-[0-9]+-[0-9a-f]{16}\.ul")
+# How much of a failing program's complaint is kept for the log.
+MAX_COMPLAINT = 2000
+
 RESPONSE_SUCCESS = re.compile(rb"(?im)^response:\s*success\s*$")
 
 log = logging.getLogger("allstar-ami-gate")
@@ -237,6 +303,10 @@ class Config:
     link_targets: dict[str, Targets] = field(default_factory=dict)
     # None when [node_stats] is off.
     node_stats: NodeStats | None = None
+    # [play]'s folder and [speak]'s settings, if the section is there at all;
+    # `enabled` says whether it is on.
+    sound_folder: str = ""
+    speak: Speak | None = None
 
 
 @dataclass(frozen=True)
@@ -245,6 +315,30 @@ class NodeStats:
 
     interval: float
     temp_unit: Literal["C", "F"]
+
+
+@dataclass(frozen=True)
+class Speak:
+    """[speak]'s settings: how a text becomes a sound file, and where the file goes."""
+
+    folder: str
+    # Reads the text on stdin and writes a WAV to stdout. Run directly, never through a shell.
+    command: tuple[str, ...]
+    sox: str
+    max_chars: int
+
+    def problem(self) -> str | None:
+        """Why no text can be rendered right now, or None. Looked up each time: a package may come or go."""
+        for program in (self.command[0], self.sox):
+            if not (os.path.isfile(program) and os.access(program, os.X_OK)):
+                return f"{program} can't be run"
+        for word in self.command[1:]:
+            # The voice file, most likely. Without it the program starts and then fails.
+            if word.startswith("/") and not os.access(word, os.R_OK):
+                return f"{word} can't be read"
+        if not (os.path.isdir(self.folder) and os.access(self.folder, os.W_OK | os.X_OK)):
+            return f"the gate can't write in {self.folder}"
+        return None
 
 
 def _port(section: str, key: str, value: str) -> int:
@@ -405,12 +499,28 @@ def load_config(path: str) -> Config:
     link_targets: dict[str, Targets] = {}
     enabled: set[str] = set()
     node_stats: NodeStats | None = None
+    sound_folder = ""
+    speak: Speak | None = None
     for section in parser.sections():
         values = parser[section]
         if section == "general":
             continue
         if section == NODE_STATS_SECTION:
             node_stats = _load_node_stats(values, local_nodes)
+            continue
+        if section in OWN_SECTIONS:
+            if section == SPEAK_SECTION:
+                speak = _load_speak(values)
+                folder = speak.folder
+            else:
+                _check_keys(section, values, PLAY_KEYS)
+                folder = sound_folder = _folder(section, values.get("folder", ""))
+            if _enabled(section, values):
+                if not folder:
+                    raise ConfigError(f"[{section}] is enabled but folder is missing")
+                if not local_nodes:
+                    raise ConfigError(f"[{section}] is enabled but [general] local_nodes is missing")
+                enabled.add(section)
             continue
         if section in LINK_SECTIONS:
             _check_keys(section, values, {"enabled", "targets", "exclude"})
@@ -442,6 +552,8 @@ def load_config(path: str) -> Config:
         enabled=frozenset(enabled),
         link_targets=link_targets,
         node_stats=node_stats,
+        sound_folder=sound_folder,
+        speak=speak,
         listen=general["listen"].strip(),
         port=_port("general", "port", general.get("port", "5038")),
         upstream_host=general.get("upstream_host", "127.0.0.1").strip(),
@@ -547,6 +659,37 @@ def _load_node_stats(values: configparser.SectionProxy, local_nodes: frozenset[s
     return NodeStats(interval=interval, temp_unit=cast(Literal["C", "F"], unit))
 
 
+def _load_speak(values: configparser.SectionProxy) -> Speak:
+    """[speak]'s settings. A program or voice that isn't there is no error here: see Speak.problem."""
+    section = SPEAK_SECTION
+    _check_keys(section, values, SPEAK_KEYS)
+    command = tuple(values.get("command", SPEAK_PROGRAM).split())
+    if not command or not command[0].startswith("/"):
+        raise ConfigError(f"[{section}] command must start with the full path of a program")
+    sox = values.get("sox", SPEAK_SOX).strip()
+    if not sox.startswith("/"):
+        raise ConfigError(f"[{section}] sox must be the full path of a program")
+    try:
+        max_chars = int(values.get("max_chars", str(SPEAK_DEFAULT_CHARS)))
+    except ValueError:
+        max_chars = 0
+    if not 1 <= max_chars <= SPEAK_MOST_CHARS:
+        raise ConfigError(f"[{section}] max_chars must be a whole number from 1 to {SPEAK_MOST_CHARS}")
+    folder = _folder(section, values.get("folder", SPEAK_FOLDER))
+    return Speak(folder=folder, command=command, sox=sox, max_chars=max_chars)
+
+
+def _folder(section: str, value: str) -> str:
+    """A folder Asterisk plays from, or "" when unset. It need not exist: that is checked when it is used."""
+    folder = value.strip().rstrip("/")
+    if value.strip() and (len(folder) > MAX_FOLDER or not SOUND_FOLDER.fullmatch(folder)):
+        raise ConfigError(
+            f"[{section}] folder must be a full path of letters, digits, _ . - and /,"
+            f" with no part starting with a dot, at most {MAX_FOLDER} characters"
+        )
+    return folder
+
+
 def _load_login(section: str, name: str, values: configparser.SectionProxy) -> Login:
     _check_keys(section, values, LOGIN_KEYS)
     secret = values.get("secret", "").strip()
@@ -579,12 +722,14 @@ def _load_login(section: str, name: str, values: configparser.SectionProxy) -> L
 class Verdict:
     """The gate's decision on one Command: `text` is what to send, or None to refuse.
 
-    `logged` is False for polls, which would otherwise flood the log.
+    `logged` is False for polls, which would otherwise flood the log. `own` is
+    True for the gate's own commands, whose `text` the gate acts on instead.
     """
 
     text: str | None
     reason: str
     logged: bool = True
+    own: bool = False
 
 
 def _node_command(text: str) -> tuple[str, str, str | None] | None:
@@ -600,6 +745,10 @@ def _node_command(text: str) -> tuple[str, str, str | None] | None:
         return DISCONNECT_ALL_SECTION, match[1], None
     if match := DTMF_COMMAND.fullmatch(text):
         return DTMF_SECTION, match[1], None
+    if match := RENDER_COMMAND.fullmatch(text) or SPEAK_COMMAND.fullmatch(text):
+        return SPEAK_SECTION, match[1], None
+    if match := SOUNDS_COMMAND.fullmatch(text) or PLAY_COMMAND.fullmatch(text):
+        return PLAY_SECTION, match[1], None
     return None
 
 
@@ -626,6 +775,8 @@ def judge_command(config: Config, login: Login, command: str | None) -> Verdict:
     ever sent, so what was checked is exactly what runs.
     """
     text = " ".join((command or "").split())
+    if text == FEATURES_COMMAND:
+        return Verdict(text, "features", logged=False, own=True)
     if poll := _poll_command(text):
         # Read-only, so any login may run it. Dashboards poll these (Allmon3's
         # keepalive every minute, SM-Elite's RX meter several times a second),
@@ -648,7 +799,308 @@ def judge_command(config: Config, login: Login, command: str | None) -> Verdict:
         return Verdict(None, f"{local} is not a local node")
     if target is not None and (reason := config.link_targets[section].refusal(section, target)):
         return Verdict(None, reason)
-    return Verdict(text, section)
+    return Verdict(text, section, own=section in OWN_SECTIONS)
+
+
+class CannotPlay(Exception):
+    """A gate command passed the rules but can't be carried out. The text goes in `Message:`."""
+
+
+@dataclass(frozen=True)
+class Answer:
+    """What one of the gate's own commands came to: lines for the dashboard, or a command for Asterisk to answer."""
+
+    lines: list[str] = field(default_factory=list)
+    send: str | None = None
+    # Fields for the log line, after the command itself.
+    note: str = ""
+
+
+def _names_inside(folder: os.DirEntry[str]) -> list[str]:
+    """The names, without extension, of everything in one subfolder of the sound folder."""
+    try:
+        return [name.partition(".")[0] for name in os.listdir(folder.path)]
+    except OSError as exc:
+        # Asterisk may be able to read it, so nothing can be said to be safe. Quoted: a folder's name may hold anything.
+        raise CannotPlay(
+            f"the folder {quote_for_log(folder.name)} in the sound folder can't be read: {exc.strerror}"
+        ) from None
+
+
+def list_sounds(folder: str) -> list[str]:
+    """The sounds that may be played from `folder`: the names, without extension, of its regular files.
+
+    Asterisk is given the name alone and picks the file itself. It follows
+    links, and it tries <folder>/<language>/<name> first, even for a full path.
+    So a name with a link under any extension, or also found in a subfolder, is
+    left out.
+    """
+    sounds: set[str] = set()
+    unsafe: set[str] = set()
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                name, _, extension = entry.name.partition(".")
+                if entry.is_dir():
+                    unsafe.update(_names_inside(entry))
+                if entry.is_symlink():
+                    unsafe.add(name)
+                elif entry.is_file() and extension in SOUND_EXTENSIONS and SOUND_NAME.fullmatch(name):
+                    sounds.add(name)
+    except OSError as exc:
+        raise CannotPlay(f"the sound folder can't be read: {exc.strerror}") from None
+    return sorted(sounds - unsafe)
+
+
+def own_section_problems(config: Config) -> dict[str, str | None]:
+    """Each of [speak] and [play] that is on, with why it can't work right now, or None if it can."""
+    problems: dict[str, str | None] = {}
+    if SPEAK_SECTION in config.enabled and config.speak is not None:
+        problems[SPEAK_SECTION] = config.speak.problem()
+    if PLAY_SECTION in config.enabled:
+        try:
+            list_sounds(config.sound_folder)
+            problems[PLAY_SECTION] = None
+        except CannotPlay as exc:
+            problems[PLAY_SECTION] = str(exc)
+    return problems
+
+
+def features(config: Config, login: Login) -> list[str]:
+    """What `gate features` answers `login`: one line for each feature it may use and that can work."""
+    if login.mode != "write":
+        return []
+    nodes = ",".join(sorted(config.local_nodes, key=int))
+    lines = []
+    for section, problem in own_section_problems(config).items():
+        if problem is None:
+            limit = f" max_chars={config.speak.max_chars}" if section == SPEAK_SECTION and config.speak else ""
+            lines.append(f"{section} nodes={nodes}{limit}")
+    return lines
+
+
+def log_own_sections(config: Config) -> None:
+    """Say at start and reload whether [speak] and [play], if on, can work.
+
+    Not a config error: a missing voice must not take the link commands down with it.
+    """
+    for section, problem in own_section_problems(config).items():
+        if problem is None:
+            log.info(f"{section}: ready")
+        else:
+            log.warning(f"{section}: can't work: {problem}")
+
+
+def check_speech(text: str, max_chars: int) -> str:
+    """The text to speak, composed (NFC) so an accent typed apart counts as its letter, or CannotPlay."""
+    text = unicodedata.normalize("NFC", text)
+    if len(text) > max_chars:
+        raise CannotPlay(f"the text is longer than {max_chars} characters")
+    for ch in text:
+        if not (ch.isalpha() or (ch.isascii() and ch.isdigit()) or ch in SPEAK_PUNCTUATION):
+            shown = ch if ch.isprintable() else f"U+{ord(ch):04X}"
+            raise CannotPlay(f"the text has a character that can't be spoken: {shown}")
+    if not any(ch.isalnum() for ch in text):
+        raise CannotPlay("the text has no letter or digit to speak")
+    return text
+
+
+async def _feed(stdin: asyncio.StreamWriter, data: bytes) -> None:
+    """Write a program its whole input. One that exits without reading it all is judged by its exit code."""
+    try:
+        stdin.write(data)
+        await stdin.drain()
+        stdin.close()
+        await stdin.wait_closed()
+    except ConnectionError:
+        pass
+
+
+async def _complaint(stderr: asyncio.StreamReader) -> str:
+    """The last line a program wrote to stderr, reading it all so the program never blocks on it."""
+    tail = b""
+    while chunk := await stderr.read(4096):
+        tail = (tail + chunk)[-MAX_COMPLAINT:]
+    lines = tail.decode("utf-8", "replace").strip().splitlines()
+    return lines[-1] if lines else ""
+
+
+def _offer_to_oom_killer(pid: int) -> None:
+    """Make a program the first thing killed when memory runs out, rather than Asterisk or the gate.
+
+    Raising the score takes no privilege, and the unit leaves /proc writable.
+    """
+    try:
+        with open(f"/proc/{pid}/oom_score_adj", "w", encoding="ascii") as handle:
+            handle.write("1000")
+    except OSError:
+        pass  # Already over, or not Linux.
+
+
+async def run_program(label: str, argv: tuple[str, ...], data: bytes, limit: int) -> bytes:
+    """Run one program of the speech path on `data` and return what it wrote to stdout, at most `limit` bytes.
+
+    Nothing it started outlives the call, however the call ends.
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            # A session, so a process group, of its own: the program may be a script that starts the real one.
+            cwd="/", env=PROGRAM_ENV, start_new_session=True,
+        )
+    except OSError as exc:
+        raise CannotPlay(f"the {label} program can't be run: {exc.strerror}") from None
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    # Before it gets its input, so before it does any work.
+    _offer_to_oom_killer(proc.pid)
+    feed = asyncio.create_task(_feed(proc.stdin, data))
+    complaint = asyncio.create_task(_complaint(proc.stderr))
+    try:
+        output = bytearray()
+        while chunk := await proc.stdout.read(65536):
+            output += chunk
+            if len(output) > limit:
+                raise CannotPlay(f"the text takes longer than {MAX_SPEECH_SECONDS} seconds to say")
+        await feed
+        said = await complaint
+        code = await proc.wait()
+    finally:
+        feed.cancel()
+        complaint.cancel()
+        try:
+            # Even when it ended well: a helper it left behind is still in its group.
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass  # Nothing left to kill.
+        await proc.wait()
+    if code != 0:
+        log.error(f"speak: the {label} program failed: exit={code} said={quote_for_log(said)}")
+        raise CannotPlay(f"the {label} program failed")
+    return bytes(output)
+
+
+@dataclass(eq=False)
+class Rendered:
+    """A text made into audio, and who may have it played where."""
+
+    ident: str
+    node: str
+    login: str
+    text: str
+    # The file's path without its extension, as `rpt localplay` takes it. Its name
+    # is random too, and not the id: every user of the machine can list the folder.
+    base: str
+    seconds: float
+    spoken: bool = False
+    expiry: asyncio.TimerHandle | None = None
+
+
+class Speaker:
+    """Renders texts to files Asterisk can play, one at a time per node, and removes them after a while.
+
+    It belongs to the gate, not to a session or a config, so its limits hold
+    across dashboards and reloads, and a text can be spoken from another session.
+    """
+
+    def __init__(self) -> None:
+        self.rendering: set[str] = set()
+        # By id. A spoken one stays until its file goes, but can't be spoken again.
+        self.kept: dict[str, Rendered] = {}
+
+    async def render(self, speak: Speak, node: str, login: str, text: str) -> Rendered:
+        """Render `text`, to be spoken on `node` by `login` and no one else."""
+        if node in self.rendering:
+            raise CannotPlay(f"{node} is already rendering a text; try again when it is done")
+        kept = [rendered for rendered in self.kept.values() if rendered.node == node]
+        unspoken = sum(not rendered.spoken for rendered in kept)
+        if unspoken >= MAX_UNSPOKEN_PER_NODE:
+            raise CannotPlay(
+                f"{node} already has {unspoken} rendered texts waiting; speak one, or wait until they expire"
+            )
+        if len(kept) >= MAX_KEPT_PER_NODE:
+            raise CannotPlay(f"{node} has had {len(kept)} texts in a short time; wait a few minutes")
+        if problem := speak.problem():
+            raise CannotPlay(problem)
+        self.rendering.add(node)
+        try:
+            async with asyncio.timeout(RENDER_TIMEOUT):
+                wav = await run_program("text-to-speech", speak.command, f"{text}\n".encode(), MAX_WAV)
+                # sox calls an empty input an error, which would blame the wrong program.
+                audio = wav and await run_program("sox", (speak.sox, *SOX_ARGS), wav, MAX_SPEECH_SECONDS * MULAW_RATE)
+        except TimeoutError:
+            raise CannotPlay(f"rendering took longer than {RENDER_TIMEOUT:g} seconds") from None
+        finally:
+            self.rendering.discard(node)
+        if not audio:
+            raise CannotPlay("the text-to-speech program made no sound")
+        base = os.path.join(speak.folder, f"speak-{node}-{secrets.token_hex(8)}")
+        rendered = Rendered(secrets.token_hex(8), node, login, text, base, round(len(audio) / MULAW_RATE, 1))
+        try:
+            self.write(rendered, audio)
+        except OSError as exc:
+            # A full disk, say: don't leave half a file behind.
+            self.remove(rendered)
+            raise CannotPlay(f"the gate can't write in {speak.folder}: {exc.strerror}") from None
+        return rendered
+
+    def write(self, rendered: Rendered, audio: bytes) -> None:
+        """Write the audio where Asterisk can read it, and keep it for SPEAK_KEEP seconds."""
+        # O_EXCL never follows or reuses something already there.
+        fd = os.open(f"{rendered.base}.ul", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with open(fd, "wb") as handle:
+            handle.write(audio)
+            # Asterisk runs as another user, and the unit's UMask would hide the file from it.
+            os.fchmod(fd, 0o644)
+        self.kept[rendered.ident] = rendered
+        self.keep(rendered)
+
+    def keep(self, rendered: Rendered) -> None:
+        """Keep a rendered text for SPEAK_KEEP seconds from now."""
+        if rendered.expiry is not None:
+            rendered.expiry.cancel()
+        rendered.expiry = asyncio.get_running_loop().call_later(SPEAK_KEEP, self.remove, rendered)
+
+    def speak(self, node: str, login: str, ident: str) -> Rendered:
+        """Take the text with this id to be played, once.
+
+        An id that is someone else's, another node's, spent, expired or made up
+        gets one and the same answer.
+        """
+        rendered = self.kept.get(ident)
+        if rendered is None or rendered.spoken or (rendered.node, rendered.login) != (node, login):
+            raise CannotPlay("no text with that id is waiting; it may have been spoken already or expired")
+        rendered.spoken = True
+        self.keep(rendered)
+        return rendered
+
+    def remove(self, rendered: Rendered) -> None:
+        """Forget a rendered text and remove its file, if they are still there."""
+        if rendered.expiry is not None:
+            rendered.expiry.cancel()
+        self.kept.pop(rendered.ident, None)
+        try:
+            os.unlink(f"{rendered.base}.ul")
+        except OSError:
+            pass
+
+    def remove_all(self) -> None:
+        """Remove every file still kept, for shutdown."""
+        for rendered in list(self.kept.values()):
+            self.remove(rendered)
+
+    @staticmethod
+    def remove_leftovers(folder: str) -> None:
+        """Remove the rendered files of a gate that was killed. The unit's folder is always new; another may not be."""
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return
+        for name in names:
+            if RENDERED_FILE.fullmatch(name):
+                try:
+                    os.unlink(os.path.join(folder, name))
+                except OSError:
+                    pass
 
 
 class Refused(Exception):
@@ -706,6 +1158,14 @@ async def send_reply(
     echo = f"ActionID: {action_id}\r\n" if action_id is not None else ""
     shown = f"Output: {message}\r\n" if response == "Error" and action == "command" else ""
     writer.write(f"Response: {response}\r\n{echo}Message: {message}\r\n{shown}\r\n".encode())
+    await writer.drain()
+
+
+async def send_output(writer: asyncio.StreamWriter, action_id: str | None, lines: list[str]) -> None:
+    """Answer one of the gate's own commands as Asterisk answers a CLI command that printed `lines`."""
+    echo = f"ActionID: {action_id}\r\n" if action_id is not None else ""
+    output = "".join(f"Output: {line}\r\n" for line in lines)
+    writer.write(f"Response: Success\r\n{echo}Message: Command output follows\r\n{output}\r\n".encode())
     await writer.drain()
 
 
@@ -814,6 +1274,21 @@ def keep_alive(writer: asyncio.StreamWriter) -> None:
         pass
 
 
+def hung_up(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
+    """True if the other end has closed its side, even with bytes from before that still unread."""
+    if writer.is_closing() or reader.at_eof():
+        return True
+    # at_eof() stays False while anything is unread, such as a Logoff sent just
+    # before the close, so ask the kernel. Linux only; elsewhere at_eof() has to do.
+    sock = writer.get_extra_info("socket")
+    event = getattr(select, "POLLRDHUP", None)
+    if sock is None or event is None:
+        return False
+    poller = select.poll()
+    poller.register(sock, event)
+    return bool(poller.poll(0))
+
+
 def reset(writer: asyncio.StreamWriter) -> None:
     """Close a connection with a reset, dropping everything still queued for the other end.
 
@@ -888,6 +1363,11 @@ class Upstream:
             return await self.reader.readuntil(b"\r\n\r\n")
         except asyncio.IncompleteReadError:
             return None
+
+    @property
+    def closed(self) -> bool:
+        """True once Asterisk has closed the session, though nothing may have read or written since."""
+        return hung_up(self.reader, self.writer)
 
     def close(self) -> None:
         """Drop the session to Asterisk."""
@@ -1175,6 +1655,7 @@ class StatsPublisher:
 class Session:
     """One dashboard connection, from greeting to close, as shutdown and a reload need to see it."""
 
+    reader: asyncio.StreamReader
     writer: asyncio.StreamWriter
     task: asyncio.Task | None
     source: IpAddress
@@ -1184,6 +1665,15 @@ class Session:
     relay: asyncio.Task | None = None
     # Set by a reload that ends the session; whatever the dashboard had already sent is then dropped.
     revoked: bool = False
+
+    def over(self) -> str | None:
+        """Why the session is over though its task hasn't noticed yet, being busy; None if it isn't."""
+        # First: the relay closes the dashboard's connection as soon as Asterisk closes its own.
+        if self.upstream is None or self.upstream.closed:
+            return "Asterisk closed the session"
+        if hung_up(self.reader, self.writer):
+            return "the dashboard closed the connection"
+        return None
 
     def abort(self) -> None:
         """End the session now: reset the dashboard's connection, and stop its relay, upstream session and task.
@@ -1271,6 +1761,7 @@ class Gate:
         # Set at shutdown: a connection accepted just before shutdown is reset as soon as its task runs.
         self.stopping = False
         self.refusals = RefusalLog()
+        self.speaker = Speaker()
 
     @staticmethod
     def stats_settings(config: Config) -> tuple[object, ...] | None:
@@ -1346,6 +1837,7 @@ class Gate:
         except Exception as exc:
             # Optional, so the new rules stand; a later reload tries again.
             log.error(f"node stats: cannot start: {type(exc).__name__}: {exc}")
+        log_own_sections(config)
         log.info(f"reloaded: {path}")
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -1368,7 +1860,7 @@ class Gate:
             writer.close()
             self.refusals.add(source, refusal)
             return
-        session = Session(writer, asyncio.current_task(), source)
+        session = Session(reader, writer, asyncio.current_task(), source)
         self.sessions[writer] = session
         upstream: Upstream | None = None
         try:
@@ -1470,15 +1962,35 @@ class Gate:
                             self.log_refused(message, login, source, verdict.reason)
                         await send_reply(writer, "Error", action_id, verdict.reason, action)
                         continue
+                    send, note = verdict.text, ""
+                    if verdict.own:
+                        try:
+                            answer = await self.own_command(session, verdict.text)
+                        except asyncio.CancelledError:
+                            # Only rendering waits, so only a text can be cut short: by a reload, or shutdown.
+                            self.log_refused(
+                                message, login, source, "session ended while the text was being rendered"
+                            )
+                            raise
+                        except CannotPlay as exc:
+                            self.log_refused(message, login, source, str(exc))
+                            await send_reply(writer, "Error", action_id, str(exc), action)
+                            continue
+                        if answer.send is None:
+                            if verdict.logged:
+                                self.log_allowed(login, source, verdict, answer.note)
+                            await send_output(writer, action_id, answer.lines)
+                            continue
+                        send, note = answer.send, answer.note
                     # Built fresh: only the checked text and the ActionID go upstream,
                     # never other headers the client added.
-                    headers = [("Action", "Command"), ("Command", verdict.text)]
+                    headers = [("Action", "Command"), ("Command", send)]
                     if action_id is not None:
                         headers.append(("ActionID", action_id))
                     upstream.writer.write(Message(headers).encode())
                     await upstream.writer.drain()
                     if verdict.logged:
-                        self.log_allowed(login, source, verdict)
+                        self.log_allowed(login, source, verdict, note)
                 else:
                     reason = self.refusal_reason(message)
                     self.log_refused(message, login, source, reason)
@@ -1492,6 +2004,41 @@ class Gate:
                 session.upstream.close()
             writer.close()
             self.sessions.pop(writer, None)
+
+    async def own_command(self, session: Session, text: str) -> Answer:
+        """Carry out one of the gate's own commands, already judged."""
+        if session.login is None:
+            raise CannotPlay("login ended")
+        if text == FEATURES_COMMAND:
+            return Answer(features(self.config, session.login))
+        _, verb, node, *rest = text.split(" ", 3)
+        if verb == "render" and self.config.speak is not None:
+            speak = self.config.speak
+            speech = check_speech(rest[0], speak.max_chars)
+            rendered = await self.speaker.render(speak, node, session.login.name, speech)
+            # A reload during the render may have turned speak off, or made the login read-only.
+            now = judge_command(self.config, session.login, text)
+            # And with the session over, no one would learn the id.
+            if problem := now.reason if now.text is None else session.over():
+                self.speaker.remove(rendered)
+                raise CannotPlay(problem)
+            return Answer(
+                [f"id={rendered.ident} seconds={rendered.seconds} expires={SPEAK_KEEP:g}"],
+                note=f" id={quote_for_log(rendered.ident)}",
+            )
+        if verb in ("speak", "play") and (session.upstream is None or session.upstream.closed):
+            # Before the text is spent, so it can still be spoken from a new session.
+            raise CannotPlay("Asterisk closed the session")
+        if verb == "speak":
+            rendered = self.speaker.speak(node, session.login.name, rest[0])
+            return Answer(send=f"rpt localplay {node} {rendered.base}", note=f" text={quote_for_log(rendered.text)}")
+        sounds = list_sounds(self.config.sound_folder)
+        if verb == "sounds":
+            return Answer(sounds)
+        if rest[0] not in sounds:
+            # The log line has the name as it was sent.
+            raise CannotPlay("no such sound" if not SOUND_NAME.fullmatch(rest[0]) else f"no sound named {rest[0]}")
+        return Answer(send=f"rpt localplay {node} {self.config.sound_folder}/{rest[0]}")
 
     def connection_refusal(self, source: IpAddress) -> str | None:
         """Why a new connection from `source` is closed before the greeting, or None to greet it.
@@ -1566,11 +2113,11 @@ class Gate:
         return f"Action {message.get('action')} not permitted by the gate"
 
     @staticmethod
-    def log_allowed(login: Login, source: IpAddress, verdict: Verdict) -> None:
-        """Log one command sent to Asterisk, as the normalised text that was sent."""
+    def log_allowed(login: Login, source: IpAddress, verdict: Verdict, note: str = "") -> None:
+        """Log one command sent to Asterisk or carried out by the gate, as normalised; `note` is more to say of it."""
         log.info(
             f"allowed: login={quote_for_log(login.name)} source={source}"
-            f" command={quote_for_log(verdict.text or '')} reason={quote_for_log(verdict.reason)}"
+            f" command={quote_for_log(verdict.text or '')} reason={quote_for_log(verdict.reason)}{note}"
         )
 
     @staticmethod
@@ -1644,6 +2191,9 @@ async def serve(config: Config, path: str) -> None:
         shown = f"[{host}]" if ":" in host else host
         log.info(f"listening on {shown}:{port}")
     gate.update_stats(None)
+    log_own_sections(config)
+    if config.speak is not None and config.speak.folder:
+        gate.speaker.remove_leftovers(config.speak.folder)
     await stop.wait()
     # Closed first, so nothing is accepted while the sessions are aborted. Since
     # 3.12 wait_closed() waits for every connection, which the aborts end at once.
@@ -1651,6 +2201,7 @@ async def serve(config: Config, path: str) -> None:
     gate.abort_all()
     await gate.stop_stats()
     await server.wait_closed()
+    gate.speaker.remove_all()
     # Cancels the summary timer, and logs what this period refused rather than losing it.
     gate.refusals.summarise()
     log.info("stopped")

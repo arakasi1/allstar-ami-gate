@@ -41,8 +41,8 @@ upstream_username = allstar-ami-gate
 upstream_secret = CHANGE-ME-upstream-secret
 
 ; The AllStar node or nodes this gate serves, separated by commas or spaces.
-; Every link, disconnect, DTMF or rpt stats command must name one of them as
-; the node that acts, and node stats are set on each. Set this before turning
+; Every link, disconnect, DTMF, speak, play or rpt stats command must name one
+; of them as the node that acts, and node stats are set on each. Set this before turning
 ; on any action but uptime and rx_audio_stats. Node numbers, here and in every
 ; setting below, are written as ASL writes them: no leading zero, at most seven
 ; digits.
@@ -87,8 +87,8 @@ secret = CHANGE-ME-viewer-secret
 ; "Authentication failed" if it tries this login.
 permit = 192.0.2.20
 ; "read" or "write". A read login may only poll status: every link,
-; disconnect and DTMF command is refused to it, even one turned on below.
-; Use write only for a dashboard that must link, unlink or send DTMF.
+; disconnect, DTMF, speak and play command is refused to it, even one turned
+; on below. Use write only for a dashboard that must do one of those.
 mode = read
 
 ; A login that may send the commands turned on below. Its settings work as
@@ -100,9 +100,9 @@ mode = write
 
 
 ; Actions. Each section below allows one kind of command. The link,
-; disconnect and DTMF sections serve write logins only; uptime, status and
-; rx_audio_stats only read, so they serve any login. Every one is off until
-; its "enabled" says yes.
+; disconnect, DTMF, speak and play sections serve write logins only; uptime,
+; status and rx_audio_stats only read, so they serve any login. Every one is
+; off until its "enabled" says yes.
 ;
 ; The link sections also take "targets": the nodes the command may name, as
 ; "club", "outside" and node numbers in any mix, separated by commas or
@@ -205,6 +205,58 @@ enabled = no
 ; receives. It reads the driver's active USB device, not a node you name.
 [rx_audio_stats]
 enabled = no
+
+
+; Speak and play. These two are commands of the gate's own, for a dashboard
+; that announces things on the node, such as a link about to be made. Both
+; play on the node's own RF only (rpt localplay); nothing is sent to its
+; links. Both serve write logins only, name a node in local_nodes, and need
+; local_nodes. Each takes effect on reload. The journal then says "speak: ready"
+; or "play: ready", or why it can't work. A dashboard asks with "gate features"
+; whether it may use them.
+
+; Speak: a write login may have the node say a short text. The gate renders
+; it with the text-to-speech program below ("gate render <node> <text>") and
+; answers with an id; the dashboard then has it played, when the node is
+; unkeyed, with "gate speak <node> <id>". Only the login that had it
+; rendered can do that, once, within 10 minutes. A text may hold letters,
+; digits, spaces and . , ; : ! ? ' " ( ) - / & % + # @ $ and the degree
+; sign, dashes, curly quotes and the ellipsis; anything else is refused, as
+; is a text that takes over 60 seconds to say or to render. One text at a
+; time is rendered per node, at most 5 may wait to be spoken, and at most 20
+; files are kept. Turning it on trusts every write login to put words on the
+; air under your callsign. It needs the asl3-tts package and the
+; RuntimeDirectory line in the systemd unit (see the README).
+[speak]
+enabled = no
+; The longest text taken, in characters: 1 to 480, 300 if unset.
+max_chars = 300
+; The text-to-speech program: its full path, then its options, separated by
+; spaces (no quotes; it is not run by a shell). It must read the text on its
+; standard input and write a WAV file to its standard output. This is
+; asl3-tts's piper with its default voice; for another voice, change the .onnx
+; file. Unset, it is this.
+command = /usr/bin/piper --model /var/lib/piper-tts/en_US-amy-low.onnx --output_file -
+; sox, which turns the WAV into what Asterisk plays. Unset, it is this.
+sox = /usr/bin/sox
+; Where the rendered audio goes for Asterisk to read. The systemd unit makes
+; this folder; another one must be writable by the gate, readable by Asterisk,
+; and allowed in the unit (ReadWritePaths). Files are removed 10 minutes
+; after they were rendered or spoken. Unset, it is this.
+folder = /run/allstar-ami-gate
+
+; Play: a write login may list the sounds in one folder ("gate sounds <node>")
+; and play one by name ("gate play <node> <name>"). Only files directly in the
+; folder count, with a name of letters, digits, _ and - (at most 64) and an
+; extension Asterisk plays: ul, ulaw, al, alaw, gsm, g722, sln, sln16 or wav.
+; A name with a symbolic link under any extension, or also found in a
+; subfolder, is left out.
+[play]
+enabled = no
+; The folder of sounds a dashboard may play: a full path of letters, digits,
+; _ . - and /. Make one just for this, owned by root and readable by all:
+; whoever can write in it decides what goes on the air.
+folder = /usr/local/share/allstar-ami-gate/sounds
 
 
 ; Node stats. Not a filter rule: with this on, the gate itself sets the

@@ -7,7 +7,7 @@ import re
 import unittest
 from pathlib import Path
 
-from tests.harness import UPSTREAM_SECRET, UPSTREAM_USER, GateTestCase, header, run_gate_to_exit
+from tests.harness import UPSTREAM_SECRET, UPSTREAM_USER, GateTestCase, header, outputs, run_gate_to_exit
 from tests.test_link_commands import LINK_SECTIONS, SWITCH_SECTIONS
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "gate.conf.example"
@@ -45,6 +45,10 @@ COMMANDS = (
     ("rpt lstats 1999", "status"),
     ("radio tune menu-support Y", "rx_audio_stats"),
     ("susb tune menu-support Y", "rx_audio_stats"),
+    ("gate render 1999 hello", "speak"),
+    ("gate speak 1999 0123456789abcdef", "speak"),
+    ("gate sounds 1999", "play"),
+    ("gate play 1999 hello", "play"),
 )
 
 
@@ -86,6 +90,8 @@ class ExampleConfigFileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(parser["general"]), GENERAL_KEYS)
         self.assertEqual(set(parser["node_stats"]), {"enabled", "interval", "temp_unit"})
         self.assertEqual(parser["node_stats"]["enabled"], "no")
+        self.assertEqual(set(parser["speak"]), {"enabled", "max_chars", "command", "sox", "folder"})
+        self.assertEqual(set(parser["play"]), {"enabled", "folder"})
         logins = [s for s in parser.sections() if s.startswith("login:")]
         self.assertIn(f"login:{WRITE_LOGIN}", logins)
         for section in logins:
@@ -136,6 +142,12 @@ class ExampleConfigTests(GateTestCase):
                 self.assertEqual(header(reply, "actionid"), "c1", reply)
         await self.sync(client, upstream)
         self.assertEqual(upstream.actions(), ["Login", "Ping"])
+
+    async def test_no_feature_is_offered(self) -> None:
+        client, _ = await self.logged_in(WRITE_LOGIN, self.write_secret())
+        reply = await client.request(("Action", "Command"), ("Command", "gate features"), ("ActionID", "f1"))
+        self.assertEqual(header(reply, "response"), "Success", reply)
+        self.assertEqual(outputs(reply), [])
 
     async def test_node_stats_are_off(self) -> None:
         client, upstream = await self.logged_in(WRITE_LOGIN, self.write_secret())

@@ -16,7 +16,7 @@ A name and secret the gate itself owns, with its permits and a mode. A dashboard
 _Avoid_: account, user, manager user
 
 **Mode**:
-Whether a login is `read` (status only) or `write` (also link, disconnect and DTMF commands).
+Whether a login is `read` (status only) or `write` (also link, disconnect, DTMF, speak and play commands).
 _Avoid_: role, permission level
 
 **Source**:
@@ -54,3 +54,29 @@ _Avoid_: own node, home node
 **Target**:
 The node a link command asks a local node to connect to.
 _Avoid_: destination, remote node
+
+### What the gate plays
+
+**Gate command**:
+A command the gate carries out itself instead of passing it on: `gate features`, `gate render`, `gate speak`, `gate sounds` and `gate play`.
+_Avoid_: custom command, extension
+
+**Feature**:
+Speak or play, as offered to one login: turned on, allowed to that login's mode, and able to work right now.
+_Avoid_: capability, module
+
+**Render**:
+Make a short text into audio with the node's text-to-speech, for one local node and one login, without playing it.
+_Avoid_: prepare, generate, synthesize
+
+**Speak**:
+Play a rendered text on its local node. Each can be spoken once. Also names the feature as a whole, render included.
+_Avoid_: announce, say
+
+**Sound**:
+A saved audio file in the one configured folder, named without its extension.
+_Avoid_: clip, recording, announcement
+
+**Own RF**:
+What a local node transmits itself. Speak and play are heard there and are never sent to the node's links.
+_Avoid_: local audio

@@ -1,9 +1,10 @@
 # allstar-ami-gate
 
 A per-node AMI filtering proxy for AllStarLink 3. It lets a dashboard link and unlink a node
-without the AMI `command` class reaching anything else. It is a filter, plus optional node
-stats: it can also set the node's CPU temperature, load, uptime and disk use as the rpt
-variables dashboards show, so the node needs no separate updater script.
+without the AMI `command` class reaching anything else. It is a filter, plus two optional jobs of
+its own: it can set the node's CPU temperature, load, uptime and disk use as the rpt variables
+dashboards show, so the node needs no separate updater script; and it can speak a short text or
+play a saved sound on the node's own RF when a dashboard asks.
 
 ## The problem
 
@@ -42,12 +43,15 @@ replies and events come back unchanged.
 | `Command: rpt cmd <node> ilink <code> <target>`, codes 3, 13, 2, 12, 8, 18, 1, 11 | write login, that code's section is on, `<target>` is in its `targets` and not in its `exclude` |
 | `Command: rpt cmd <node> ilink 6` (disconnect all) | write login, `[disconnect_all]` is on |
 | `Command: rpt fun <node> <digits>` (DTMF: 0–9 `*` `#` A–D, at most 32) | write login, `[dtmf]` is on |
+| `Command: gate render <node> <text>`, `gate speak <node> <id>` | write login, `[speak]` is on |
+| `Command: gate sounds <node>`, `gate play <node> <name>` | write login, `[play]` is on |
+| `Command: gate features` (what this login may use of the two rows above) | any logged-in login |
 | anything else: other actions, other CLI commands | never |
 
 `<node>` must be one of the config's `local_nodes`. A read login is refused every link,
-disconnect and DTMF command, even one that is turned on; it may run only the read-only
-commands of `[uptime]`, `[status]` and `[rx_audio_stats]`. Every action is off until the config
-turns it on.
+disconnect, DTMF, speak and play command, even one that is turned on; it may run only the
+read-only commands of `[uptime]`, `[status]` and `[rx_audio_stats]`, and `gate features`. Every
+action is off until the config turns it on.
 
 A refusal is an ordinary AMI error (`Response: Error` with a `Message:` saying why, and the
 request's `ActionID`), so dashboards handle it as they would any failed command. A refused
@@ -95,12 +99,126 @@ rpt set variable 1999 cpu_up="Up 8 hours, 16 minutes" cpu_load="Load Average: 0.
 - Dashboards still can't send `rpt set variable` themselves: it isn't a command the filter
   passes.
 
+## Speak and play
+
+With `[speak]` or `[play]` on (both are off by default), a write login can have the node announce
+something. The `gate ...` commands are the gate's own: it never passes them to Asterisk, but carries
+them out and sends `rpt localplay <node> <file>`. That plays on the **node's own RF only**; nothing goes
+to its links. `rpt localplay` and `rpt playback` themselves stay refused.
+
+| Command | What it does |
+|---|---|
+| `gate features` | Lists what this login may use. Changes nothing, and isn't logged. |
+| `gate render <node> <text>` | Renders the text with the node's text-to-speech and answers with an id. Plays nothing. |
+| `gate speak <node> <id>` | Plays a rendered text, at once. |
+| `gate sounds <node>` | Lists the sounds in `[play]`'s `folder`, one `Output:` line each. |
+| `gate play <node> <name>` | Plays one of them, named without its extension. |
+
+```
+Action: Command
+Command: gate features
+ActionID: 1
+
+Response: Success
+ActionID: 1
+Message: Command output follows
+Output: speak nodes=1999 max_chars=300
+Output: play nodes=1999
+```
+
+A line is there only if the section is on, the login is a write login, and it could work right now
+(the programs, the voice and the folder are there). No lines means nothing is offered. A gate from
+before these commands refuses `gate features` like any other unknown command.
+
+Speaking takes two steps because rendering can take a minute, and the gate doesn't wait for a pause
+on the air. app_rpt plays an announcement over whoever is talking unless the node has `holdofftelem`
+set. So render first, wait until the node is unkeyed, then speak (or play a sound):
+
+```
+Action: Command
+Command: gate render 1999 The net starts in 2 minutes.
+ActionID: 2
+
+Response: Success
+ActionID: 2
+Message: Command output follows
+Output: id=3f9c01d27ab4e856 seconds=2.4 expires=600
+
+Action: Command
+Command: gate speak 1999 3f9c01d27ab4e856
+ActionID: 3
+```
+
+`seconds` is how long the text takes to say, and `expires` how many seconds the id stays good.
+
+- **The text** may hold letters (accented ones too), digits 0-9, spaces, and
+  `. , ; : ! ? ' " ( ) - / & % + # @ $ ° – — ‘ ’ “ ” …`, up to `max_chars`. Anything else is refused,
+  which keeps out whatever a speech program could read as markup. It reaches the program on its
+  standard input, never on a command line, and no shell is involved.
+- **Rendering** is limited to 60 seconds, and to 60 seconds of speech. The reply comes only once the
+  text is rendered, so a dashboard should wait that long for it. Until then the gate answers nothing
+  else on that connection; use a second one if you poll. A text whose dashboard has gone by then is
+  thrown away.
+- **An id** can be spoken once, on the node it was rendered for, by the login that had it rendered,
+  from any of that login's sessions. It is random, kept only in the gate's memory, and expires
+  after 10 minutes. Any other id gets the same refusal, whatever is wrong with it.
+- Each node renders one text at a time, and a second is refused rather than queued. At most 5
+  texts may wait to be spoken on a node, and at most 20 files are kept for it. A file is removed 10
+  minutes after it was rendered or spoken, and when the gate stops.
+- **Sounds** are the regular files directly in the folder, with a name of letters, digits, `_` and `-`
+  and an extension of `ul`, `ulaw`, `al`, `alaw`, `gsm`, `g722`, `sln`, `sln16` or `wav`. A name with a
+  symbolic link under any extension, or also found in a subfolder, is left out: Asterisk picks the
+  file itself, follows links, and tries a subfolder named for the language first. With a subfolder the
+  gate can't read, nothing is played.
+  A `.wav` must be 8 kHz, 16-bit, mono; Asterisk plays no other kind under that name.
+- "Success" means Asterisk took the command. app_rpt doesn't say whether the sound was played.
+
+### Set up speak
+
+1. Install the text-to-speech package: `sudo apt install asl3-tts`. It brings `piper`, `sox` and a voice.
+2. If the gate was installed before this feature, install the current `allstar-ami-gate.service` again
+   (see [Install](#install)), then `sudo systemctl daemon-reload` and
+   `sudo systemctl restart allstar-ami-gate`. Its `RuntimeDirectory=` line makes
+   `/run/allstar-ami-gate`. The unit gives the gate a read-only view of the system and a `/tmp` of its
+   own, so this is the one folder the gate can write that Asterisk can read.
+3. Set `enabled = yes` in `[speak]` and reload. The journal should say `speak: ready`; if it says
+   `speak: can't work:`, the rest of the line names what is missing.
+4. Check that Asterisk's user can read the folder: `sudo -u asterisk ls /run/allstar-ami-gate`.
+5. Render and speak a test text. If the program fails, the journal has the last line it printed.
+   Keep the connection open until each answer comes: if the sending side closes first (`nc -N` does
+   that), the gate takes the dashboard for gone and throws the text away.
+
+If memory runs out while a text is rendered, the kernel kills the text-to-speech program first, and
+`OOMPolicy=continue` in the unit keeps the gate running. Only that text is lost.
+
+The program runs under the unit's limits too (no memory that is both writable and executable, only
+ordinary system calls). `piper` has not yet been tried under them on a node, so step 5 is the real
+test. `asl-tts` itself won't do as the `command`: it runs only as
+root or asterisk, and plays the text itself. asl3-tts 3.0 (a beta as of December 2026) has no
+`/usr/bin/piper`; going by the package's contents, though not yet tried, this is the same engine there:
+
+```ini
+command = /usr/bin/env PYTHONPATH=/usr/lib/asl3-tts/python /usr/bin/python3 -m piper_tts --model /var/lib/piper-tts/en_US-norman-medium.onnx --output_file -
+```
+
+### Set up play
+
+```bash
+sudo install -d -m 755 -o root -g root /usr/local/share/allstar-ami-gate/sounds
+sudo install -m 644 net-soon.ul /usr/local/share/allstar-ami-gate/sounds/
+```
+
+Set `enabled = yes` in `[play]` and reload; the journal should say `play: ready`. Keep the folder
+owned by root: whoever can write in it decides what goes on the air. It can't be under `/home`,
+`/root` or `/tmp`, which the unit hides from the gate. New files need no reload.
+
 ## Requirements
 
 - An AllStarLink 3 node (Asterisk with app_rpt).
 - Python 3.11 or later, standard library only. The tests pass on 3.11, 3.12 and 3.13, which
   covers Debian 12 and 13. There is nothing to `pip install`.
 - systemd, for the included unit.
+- For `[speak]` only: the `asl3-tts` package, or another text-to-speech program, and `sox`.
 
 ## Install
 
@@ -153,7 +271,7 @@ In short:
   networks it may connect from) and `mode` (`read` or `write`).
 - One section per action: `connect`, `connect_permanent`, `monitor`, `monitor_permanent`,
   `local_monitor`, `disconnect`, `disconnect_all`, `dtmf`, `uptime`, `status`,
-  `rx_audio_stats`. Each has `enabled` (`yes` or `no`). The link sections also take `targets`:
+  `rx_audio_stats`, `speak`, `play`. Each has `enabled` (`yes` or `no`). The link sections also take `targets`:
   `any`, `club`, `outside` and node numbers, in any mix; and `exclude`, the same but `any`,
   which wins over `targets`.
 
@@ -162,6 +280,8 @@ seven digits. A `permit` can't name an IPv6 interface (`fe80::1%eth0`), because 
 compares addresses only.
 - `[node_stats]`: `enabled`, `interval` (seconds, at least 30; 300 if unset) and `temp_unit`
   (`F` or `C`; `F` if unset). See [Node stats](#node-stats).
+- `[speak]` also takes `max_chars`, `command`, `sox` and `folder`; `[play]` takes `folder`. See
+  [Speak and play](#speak-and-play).
 
 A connection from an address that no login's `permit` covers is closed as soon as the gate
 accepts it, before the greeting, so a dashboard set up from the wrong address sees its
@@ -270,6 +390,8 @@ every session the new config still permits:
   the gate reopens its own stats session (or closes it) and publishes straight away. A change
   to `local_nodes` or the `upstream_*` settings does the same for node stats. Dashboard
   sessions are not touched.
+- A text still being rendered is thrown away if the new config turns `[speak]` off or no longer
+  lets its login use it. One already waiting can't be spoken while that is so.
 - If the new file is bad, the gate keeps the old config and logs why.
 
 `systemctl reload` reports success either way. Check the journal for `reloaded:` or
@@ -282,8 +404,10 @@ it.
 
 The gate logs to stderr, one line per event in the form `LEVEL: message`; under systemd it lands
 in the journal (`journalctl -u allstar-ami-gate`). It logs every login, every reload, and every
-command it allows or refuses except polls: `RptStatus`, `Ping`, and the commands of `[uptime]`,
-`[status]` and `[rx_audio_stats]` are not logged, whether allowed or refused. Secrets never are.
+command it allows or refuses except polls: `RptStatus`, `Ping`, `gate features`, and the commands of
+`[uptime]`, `[status]` and `[rx_audio_stats]` are not logged, whether allowed or refused. Secrets
+never are. A `gate render` is logged once the text is rendered, with the id it got, and a
+`gate speak` with the text that was played.
 Client text is quoted, so it can't forge other fields.
 
 Connections closed before the greeting are counted rather than logged one by one. The first
@@ -299,6 +423,12 @@ INFO: allowed: login="operator" source=192.0.2.21 command="rpt cmd 1999 ilink 3 
 WARNING: refused: login="operator" source=192.0.2.21 action="Command" command="rpt cmd 1999 ilink 3 1995" reason="1995 is not in connect targets"
 WARNING: refused: login="operator" source=192.0.2.21 action="Command" command="core restart now" reason="Command not permitted by the gate"
 WARNING: refused: login="viewer" source=192.0.2.20 action="Command" command="rpt cmd 1999 ilink 3 1998" reason="login is read-only"
+INFO: allowed: login="operator" source=192.0.2.21 command="gate render 1999 The net starts in 2 minutes." reason="speak" id="3f9c01d27ab4e856"
+INFO: allowed: login="operator" source=192.0.2.21 command="gate speak 1999 3f9c01d27ab4e856" reason="speak" text="The net starts in 2 minutes."
+WARNING: refused: login="operator" source=192.0.2.21 action="Command" command="gate play 1999 ../x" reason="no such sound"
+ERROR: speak: the text-to-speech program failed: exit=1 said="cannot load the voice"
+INFO: speak: ready
+WARNING: play: can't work: the sound folder can't be read: No such file or directory
 WARNING: login refused: login="viewer" source=192.0.2.20 reason=wrong secret
 WARNING: connection refused: source=198.51.100.7 reason="source not permitted"
 WARNING: connections refused in the last 60 s: count=12 reasons="source not permitted: 12" sources="198.51.100.7: 12"
@@ -332,6 +462,7 @@ The tests need no node and no network. Each starts a real gate process in front 
 Asterisk AMI on loopback, connects as a dashboard would, and checks only what the dashboard got
 back and what reached the fake. A few tests connect from other loopback addresses (127.0.0.2
 and up) as other sources; they skip themselves where a second loopback address can't be used.
+The speech tests put small stand-ins for the text-to-speech program and sox in the config.
 
 Never point the gate or the tests at a live node while developing; use a throwaway one.
 

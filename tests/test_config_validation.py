@@ -138,6 +138,46 @@ MULTILINE_CASES: list[Case] = [
      f"[login:writer] {NOT_NAME_VALUE}"),
 ]
 
+FOLDER_FORM = "folder must be a full path of letters, digits, _ . - and /"
+
+
+def _section(name: str, *settings: str, enabled: str = "yes") -> Callable[[str], str]:
+    """Add a [speak] or [play] section with these settings, which the good config doesn't have."""
+    return lambda t: t + f"\n[{name}]\nenabled = {enabled}\n" + "".join(f"{line}\n" for line in settings)
+
+
+def _folder_cases() -> list[Case]:
+    """Folders Asterisk couldn't be given in a CLI command, or that climb out of where they seem to be."""
+    return [
+        (f"{section} folder {folder[:20]!r}", _section(section, f"folder = {folder}"), f"[{section}] {FOLDER_FORM}")
+        for section in ("speak", "play")
+        for folder in ("sounds", "/", "/srv/../etc", "/srv/./x", "/srv/my sounds", '/srv/"x"', "/srv//x", "/" + "x" * 200)
+    ]
+
+
+OWN_SECTION_CASES: list[Case] = [
+    *_folder_cases(),
+    ("play without a folder", _section("play"), "[play] is enabled but folder is missing"),
+    ("speak with an empty folder", _section("speak", "folder ="), "[speak] is enabled but folder is missing"),
+    ("play without local_nodes",
+     lambda t: _section("play", "folder = /srv/sounds")(link_config(5038).replace("local_nodes = 1999\n", "")),
+     "[play] is enabled but [general] local_nodes is missing"),
+    ("speak without local_nodes",
+     lambda t: _section("speak")(link_config(5038).replace("local_nodes = 1999\n", "")),
+     "[speak] is enabled but [general] local_nodes is missing"),
+    ("a speech command without a full path", _section("speak", "command = piper --output_file -"),
+     "[speak] command must start with the full path of a program"),
+    ("an empty speech command", _section("speak", "command ="),
+     "[speak] command must start with the full path of a program"),
+    ("sox without a full path", _section("speak", "sox = sox"), "[speak] sox must be the full path of a program"),
+    *((f"max_chars {bad}", _section("speak", f"max_chars = {bad}"),
+       "[speak] max_chars must be a whole number from 1 to 480") for bad in ("0", "481", "-1", "many", "")),
+    ("an unknown setting in speak", _section("speak", "voice = amy"), "[speak] unknown setting: voice"),
+    ("an unknown setting in play", _section("play", "targets = any"), "[play] unknown setting: targets"),
+    # Off, a mistake still shows before the section is turned on.
+    ("a bad folder while off", _section("play", "folder = sounds", enabled="no"), f"[play] {FOLDER_FORM}"),
+]
+
 
 class ConfigRulesAtStartTests(unittest.IsolatedAsyncioTestCase):
     """A gate started on a config that breaks a rule exits 2 with the reason, quoting no secret."""
@@ -170,6 +210,9 @@ class ConfigRulesAtStartTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_line_missing_its_equals_sign_names_the_section_and_echoes_nothing(self) -> None:
         await self.assert_exit_2(MALFORMED_CASES)
+
+    async def test_speak_and_play_settings_are_checked(self) -> None:
+        await self.assert_exit_2(OWN_SECTION_CASES)
 
     async def test_a_setting_name_of_32_characters_is_still_named(self) -> None:
         text = link_config(5038, ("connect",)).replace("mode = write\n", "mode = write\n" + "q" * 32 + " = 1\n", 1)
@@ -222,6 +265,9 @@ class ConfigRulesOnReloadTests(ReloadTestCase):
 
     async def test_a_line_missing_its_equals_sign_names_the_section_and_echoes_nothing(self) -> None:
         await self.assert_kept(MALFORMED_CASES)
+
+    async def test_speak_and_play_settings_are_checked(self) -> None:
+        await self.assert_kept(OWN_SECTION_CASES)
 
 
 async def feed_fifo(path: Path, text: str) -> None:
