@@ -192,8 +192,8 @@ If memory runs out while a text is rendered, the kernel kills the text-to-speech
 `OOMPolicy=continue` in the unit keeps the gate running. Only that text is lost.
 
 The program runs under the unit's limits too (no memory that is both writable and executable, only
-ordinary system calls). `piper` has not yet been tried under them on a node, so step 5 is the real
-test. `asl-tts` itself won't do as the `command`: it runs only as
+ordinary system calls). `piper` from asl3-tts 2.0 works under them: on a Dell Wyse 3040, a short
+sentence renders in about 4 seconds and 300 characters in about 13. `asl-tts` itself won't do as the `command`: it runs only as
 root or asterisk, and plays the text itself. asl3-tts 3.0 (a beta as of December 2026) has no
 `/usr/bin/piper`; going by the package's contents, though not yet tried, this is the same engine there:
 
