@@ -193,9 +193,11 @@ If memory runs out while a text is rendered, the kernel kills the text-to-speech
 
 The program runs under the unit's limits too (no memory that is both writable and executable, only
 ordinary system calls). `piper` from asl3-tts 2.0 works under them: on a Dell Wyse 3040, a short
-sentence renders in about 4 seconds and 300 characters in about 13. `asl-tts` itself won't do as the `command`: it runs only as
-root or asterisk, and plays the text itself. asl3-tts 3.0 (a beta as of December 2026) has no
-`/usr/bin/piper`; going by the package's contents, though not yet tried, this is the same engine there:
+sentence renders in about 4 seconds and 300 characters in about 13.
+
+`asl-tts` itself won't do as the `command`: it runs only as root or asterisk, and plays the text
+itself. asl3-tts 3.0 (a beta as of December 2026) has no `/usr/bin/piper`; going by the package's
+contents, though not yet tried, this is the same engine there:
 
 ```ini
 command = /usr/bin/env PYTHONPATH=/usr/lib/asl3-tts/python /usr/bin/python3 -m piper_tts --model /var/lib/piper-tts/en_US-norman-medium.onnx --output_file -
@@ -274,14 +276,14 @@ In short:
   `rx_audio_stats`, `speak`, `play`. Each has `enabled` (`yes` or `no`). The link sections also take `targets`:
   `any`, `club`, `outside` and node numbers, in any mix; and `exclude`, the same but `any`,
   which wins over `targets`.
-
-Every setting that takes node numbers takes them as ASL writes them: no leading zero, at most
-seven digits. A `permit` can't name an IPv6 interface (`fe80::1%eth0`), because the gate
-compares addresses only.
 - `[node_stats]`: `enabled`, `interval` (seconds, at least 30; 300 if unset) and `temp_unit`
   (`F` or `C`; `F` if unset). See [Node stats](#node-stats).
 - `[speak]` also takes `max_chars`, `command`, `sox` and `folder`; `[play]` takes `folder`. See
   [Speak and play](#speak-and-play).
+
+Every setting that takes node numbers takes them as ASL writes them: no leading zero, at most
+seven digits. A `permit` can't name an IPv6 interface (`fe80::1%eth0`), because the gate
+compares addresses only.
 
 A connection from an address that no login's `permit` covers is closed as soon as the gate
 accepts it, before the greeting, so a dashboard set up from the wrong address sees its
@@ -393,6 +395,9 @@ every session the new config still permits:
 - A text still being rendered is thrown away if the new config turns `[speak]` off or no longer
   lets its login use it. One already waiting can't be spoken while that is so.
 - If the new file is bad, the gate keeps the old config and logs why.
+
+Going back to an older gate? Take out any section it doesn't know first, such as `[speak]`: it
+refuses a config with an unknown section and won't start.
 
 `systemctl reload` reports success either way. Check the journal for `reloaded:` or
 `reload failed`.
