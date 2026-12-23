@@ -225,7 +225,7 @@ enabled = no
 ; is a text that takes over 60 seconds to say or to render. One text at a
 ; time is rendered per node, at most 5 may wait to be spoken, and at most 20
 ; files are kept. Turning it on trusts every write login to put words on the
-; air under your callsign. It needs the asl3-tts package and the
+; air under your callsign. It needs asl3-tts 3.0 or later and the
 ; RuntimeDirectory line in the systemd unit (see the README).
 [speak]
 enabled = no
@@ -234,9 +234,9 @@ max_chars = 300
 ; The text-to-speech program: its full path, then its options, separated by
 ; spaces (no quotes; it is not run by a shell). It must read the text on its
 ; standard input and write a WAV file to its standard output. This is
-; asl3-tts's piper with its default voice; for another voice, change the .onnx
+; asl3-tts 3.0's engine with its default voice; for another voice, change the .onnx
 ; file. Unset, it is this.
-command = /usr/bin/piper --model /var/lib/piper-tts/en_US-amy-low.onnx --output_file -
+command = /usr/bin/env ORT_DISABLE_TELEMETRY=1 PYTHONPATH=/usr/lib/asl3-tts/python /usr/bin/python3 -m piper_tts --model /var/lib/piper-tts/en_US-kristin-medium.onnx --output_file -
 ; sox, which turns the WAV into what Asterisk plays. Unset, it is this.
 sox = /usr/bin/sox
 ; Where the rendered audio goes for Asterisk to read. The systemd unit makes

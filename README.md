@@ -175,7 +175,10 @@ ActionID: 3
 
 ### Set up speak
 
-1. Install the text-to-speech package: `sudo apt install asl3-tts`. It brings `piper`, `sox` and a voice.
+1. Install version 3.0 or later of AllStarLink's text-to-speech package: `sudo apt install asl3-tts`. It
+   brings the speech engine, `sox` and a voice. `apt-cache policy asl3-tts` shows which version apt has; if
+   that is still 2.0, get 3.0 from [its releases](https://github.com/AllStarLink/asl3-tts/releases), or see
+   [With asl3-tts 2.0](#with-asl3-tts-20).
 2. If the gate was installed before this feature, install the current `allstar-ami-gate.service` again
    (see [Install](#install)), then `sudo systemctl daemon-reload` and
    `sudo systemctl restart allstar-ami-gate`. Its `RuntimeDirectory=` line makes
@@ -192,15 +195,27 @@ If memory runs out while a text is rendered, the kernel kills the text-to-speech
 `OOMPolicy=continue` in the unit keeps the gate running. Only that text is lost.
 
 The program runs under the unit's limits too (no memory that is both writable and executable, only
-ordinary system calls). `piper` from asl3-tts 2.0 works under them: on a Dell Wyse 3040, a short
-sentence renders in about 4 seconds and 300 characters in about 13.
+ordinary system calls). asl3-tts 3.0-5 works under them: on a Dell Wyse 3040, a short sentence renders in
+about 8 seconds and 300 characters in about 18, with about 340 MB of memory.
 
-`asl-tts` itself won't do as the `command`: it runs only as root or asterisk, and plays the text
-itself. asl3-tts 3.0 (a beta as of December 2026) has no `/usr/bin/piper`; going by the package's
-contents, though not yet tried, this is the same engine there:
+`asl-tts` itself won't do as the `command`: it writes to a file, not to its standard output. The default
+runs the same engine. `ORT_DISABLE_TELEMETRY=1` in it keeps the engine's library, onnxruntime, from
+collecting usage data for Microsoft.
+
+**Another voice:** install it with `asl-tts-voice`, then name its file in `command`. For example, after
+`sudo asl-tts-voice install en_US-amy-low`:
 
 ```ini
-command = /usr/bin/env PYTHONPATH=/usr/lib/asl3-tts/python /usr/bin/python3 -m piper_tts --model /var/lib/piper-tts/en_US-norman-medium.onnx --output_file -
+command = /usr/bin/env ORT_DISABLE_TELEMETRY=1 PYTHONPATH=/usr/lib/asl3-tts/python /usr/bin/python3 -m piper_tts --model /var/lib/piper-tts/en_US-amy-low.onnx --output_file -
+```
+
+#### With asl3-tts 2.0
+
+It has a `piper` program and another voice, so set `command` in `[speak]`, and take the line out again
+when you upgrade to 3.0:
+
+```ini
+command = /usr/bin/piper --model /var/lib/piper-tts/en_US-amy-low.onnx --output_file -
 ```
 
 ### Set up play
@@ -220,7 +235,7 @@ owned by root: whoever can write in it decides what goes on the air. It can't be
 - Python 3.11 or later, standard library only. The tests pass on 3.11, 3.12 and 3.13, which
   covers Debian 12 and 13. There is nothing to `pip install`.
 - systemd, for the included unit.
-- For `[speak]` only: the `asl3-tts` package, or another text-to-speech program, and `sox`.
+- For `[speak]` only: `asl3-tts` 3.0 or later, or another text-to-speech program, and `sox`.
 
 ## Install
 

@@ -197,8 +197,12 @@ RENDER_COMMAND = re.compile(r"gate render ([0-9]+) (.+)")
 SPEAK_COMMAND = re.compile(r"gate speak ([0-9]+) (\S+)")
 # The unit's RuntimeDirectory: the one place the gate can write that Asterisk can read.
 SPEAK_FOLDER = "/run/allstar-ami-gate"
-# asl3-tts's piper and voice. `--output_file -` writes the WAV to stdout.
-SPEAK_PROGRAM = "/usr/bin/piper --model /var/lib/piper-tts/en_US-amy-low.onnx --output_file -"
+# The speech engine and voice of asl3-tts 3.0 and later. `--output_file -` writes the WAV to stdout. Its
+# library, onnxruntime, collects usage data for Microsoft unless ORT_DISABLE_TELEMETRY is set.
+SPEAK_PROGRAM = (
+    "/usr/bin/env ORT_DISABLE_TELEMETRY=1 PYTHONPATH=/usr/lib/asl3-tts/python /usr/bin/python3 -m piper_tts"
+    " --model /var/lib/piper-tts/en_US-kristin-medium.onnx --output_file -"
+)
 SPEAK_SOX = "/usr/bin/sox"
 # WAV in, 8 kHz mono mu-law out, which Asterisk plays as a .ul file.
 SOX_ARGS = ("-t", "wav", "-", "-r", "8000", "-c", "1", "-t", "ul", "-")
