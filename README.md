@@ -8,7 +8,8 @@ play a saved sound on the node's own RF when a dashboard asks.
 
 ## The problem
 
-Dashboards such as SM-Elite and Allmon3 talk to a node through Asterisk's Manager Interface
+Dashboards such as [ASL Repeater Manager](https://github.com/arakasi1/asl-repeater-manager) and
+Allmon3 talk to a node through Asterisk's Manager Interface
 (AMI). Watching a node needs little: `RptStatus` and `RptLocalNodes` plus events. Telling the
 node to link is different. app_rpt has no AMI action for linking; it registers only
 `RptStatus` and `RptLocalNodes`. A dashboard therefore links by sending a CLI command:
@@ -371,7 +372,7 @@ write = command
 - `write = command` lets the gate send the commands it has approved, and set node stats. This
   is the class that runs anything, which is why only the gate holds it, and only on loopback.
 - `RptStatus`, `RptLocalNodes`, `Ping`, `Events` and `Logoff` need no class.
-- `read = call` is enough for Allmon3's and SM-Elite's node cards (links and keyed state) and
+- `read = call` is enough for Allmon3's and ASL Repeater Manager's node cards (links and keyed state) and
   for app_rpt's key events (`RPT_RXKEYED`, `RPT_TXKEYED`, `RPT_ETXKEYED`). If a dashboard
   behind the gate misses events, add the class it needs. The gate passes every event Asterisk
   sends to every logged-in dashboard, read logins included, so add only what a dashboard needs.
@@ -464,9 +465,10 @@ If a dashboard misbehaves behind the gate, its `refused:` lines show what it ask
 
 Some refusals are routine:
 
-- SM-Elite's "Disconnect first" is a disconnect all (`ilink 6`) before the new link. With
-  `[disconnect_all]` off, the gate refuses it, and SM-Elite sends the new link anyway, so the
-  old links stay up beside it (arakasi1/sm-elite#54).
+- ASL Repeater Manager's "Disconnect first" is a disconnect all (`ilink 6`) before the new link.
+  With `[disconnect_all]` off, the gate refuses it, and the dashboard stops there: it shows the
+  refusal, doesn't make the new link, and the old links stay up. A dashboard that ignores the
+  refusal adds the new link beside the old ones.
 - Allmon3 1.11 shows a refused command's reason under a green "Command Successful". The banner
   is Allmon3's: it is green whenever Allmon3's backend answers.
 

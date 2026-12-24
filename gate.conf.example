@@ -168,9 +168,9 @@ exclude =
 
 ; Disconnect all: drop every link the node has at once (rpt cmd <node>
 ; ilink 6). It takes no targets. Turn it on only if a dashboard needs a
-; one-click "drop everything", or for SM-Elite's "Disconnect first", which
-; drops every link this way before making the new one. With this off, that
-; drop is refused and the new link is added beside the old ones.
+; one-click "drop everything", or for ASL Repeater Manager's "Disconnect
+; first", which drops every link this way before making the new one. With
+; this off, that drop is refused and the new link isn't made.
 [disconnect_all]
 enabled = no
 
@@ -194,15 +194,15 @@ enabled = no
 ; "rpt stats <node>" and "rpt lstats <node>", for a node in local_nodes. They
 ; show the Asterisk version, the node's counters and its links' statistics,
 ; and change nothing. Allmon3 sends "core show version" as a keepalive, and
-; SM-Elite's System page asks for all three. Needs local_nodes.
+; ASL Repeater Manager asks for all three. Needs local_nodes.
 [status]
 enabled = no
 
 ; RX audio stats: lets any login, read or write, run "radio tune
 ; menu-support Y" (usbradio) and "susb tune menu-support Y" (simpleusb).
 ; Each prints one line of receive audio levels and changes no setting.
-; SM-Elite's RX level meter polls it several times a second while the node
-; receives. It reads the driver's active USB device, not a node you name.
+; ASL Repeater Manager's RX level meter polls it several times a second while
+; the node receives. It reads the driver's active USB device, not a node you name.
 [rx_audio_stats]
 enabled = no
 

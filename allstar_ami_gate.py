@@ -783,7 +783,7 @@ def judge_command(config: Config, login: Login, command: str | None) -> Verdict:
         return Verdict(text, "features", logged=False, own=True)
     if poll := _poll_command(text):
         # Read-only, so any login may run it. Dashboards poll these (Allmon3's
-        # keepalive every minute, SM-Elite's RX meter several times a second),
+        # keepalive every minute, an RX level meter several times a second),
         # so like RptStatus they are logged neither way.
         section, local = poll
         if section not in config.enabled:

@@ -399,7 +399,7 @@ class AllOffTests(LinkTestCase):
                 await self.assert_command_refused(text, "viewer", VIEWER_SECRET)
 
     async def test_refused_uptime_is_a_poll_and_not_logged(self) -> None:
-        # SM-Elite asks every tenth poll; with the section off that would be a warning forever.
+        # ASL Repeater Manager asks every tenth poll; with the section off that would be a warning forever.
         await self.assert_command_refused("core show uptime seconds", "viewer", VIEWER_SECRET)
         out = await self.stop_gate()
         self.assertNotIn("uptime", out)
