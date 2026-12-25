@@ -1,5 +1,10 @@
 # allstar-ami-gate
 
+> **Moved.** The gate is now developed in
+> [ASL Repeater Manager's repo, under `gate/`](https://github.com/arakasi1/asl-repeater-manager/tree/main/gate).
+> It is still a program of its own, with the same name and config. This repo is archived: please open
+> issues [there](https://github.com/arakasi1/asl-repeater-manager/issues).
+
 A per-node AMI filtering proxy for AllStarLink 3. It lets a dashboard link and unlink a node
 without the AMI `command` class reaching anything else. It is a filter, plus two optional jobs of
 its own: it can set the node's CPU temperature, load, uptime and disk use as the rpt variables
